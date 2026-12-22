@@ -41,5 +41,8 @@
     "mnemonic_setid": "2026-12-22",
     "retired_plan_gate": "2026-12-22"
   },
-  "metadata_schema": 2
+  "metadata_schema": 2,
+  "artifact_ids": {
+    "issuance_mode": "id10"
+  }
 }
