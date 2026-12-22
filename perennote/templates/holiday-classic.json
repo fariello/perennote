@@ -1,0 +1,32 @@
+{
+  "id": "holiday-classic",
+  "category": "holiday",
+  "order": 1,
+  "name": "Classic Winter",
+  "description": "Winter pine, burgundy, and antique gold with winter snowflake ornament.",
+  "default_subject": "Warm holiday wishes",
+  "default_title": "Season’s Greetings",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "I hope you’ll have a chance to slow down and spend some time with the people you love.",
+    "Wishing you a joyful holiday season and a happy, healthy New Year."
+  ],
+  "default_closing": "Warmly,",
+  "style": {
+    "outer_bg": "#edf1f2",
+    "card_bg": "#faf6ec",
+    "top_border": "#184e45",
+    "bottom_border": "#b09a69",
+    "rule_color": "#c6aa72",
+    "ornament_side": "&#10022;",
+    "ornament_side_color": "#246053",
+    "ornament_center": "&#10052;&#65038;",
+    "ornament_center_color": "#9c712f",
+    "title_color": "#882d3d",
+    "title_italic": true,
+    "subtitle_color": "#245448",
+    "body_color": "#203746",
+    "footer_rule": "#c6b38b"
+  }
+}

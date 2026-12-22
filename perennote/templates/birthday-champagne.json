@@ -1,0 +1,32 @@
+{
+  "id": "birthday-champagne",
+  "category": "birthday",
+  "order": 3,
+  "name": "Champagne Toast",
+  "description": "Engraved clinking flutes in claret burgundy and champagne gold.",
+  "default_subject": "Raising a glass on your birthday",
+  "default_title": "Warmest Birthday Wishes",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Raising a glass to you today and wishing you a memorable birthday celebration.",
+    "Here’s to another wonderful year ahead."
+  ],
+  "default_closing": "Cheers,",
+  "style": {
+    "outer_bg": "#f2eeef",
+    "card_bg": "#faf6ec",
+    "top_border": "#6e2639",
+    "bottom_border": "#b08a3e",
+    "inner_frame": "#dcc9a1",
+    "emblem_png": "emblem-birthday-champagne.png",
+    "emblem_width": 168,
+    "emblem_height": 73,
+    "emblem_alt": "Champagne toast",
+    "title_color": "#6e2639",
+    "title_italic": true,
+    "subtitle_color": "#735a42",
+    "body_color": "#2c2a30",
+    "footer_rule": "#d2bf97"
+  }
+}

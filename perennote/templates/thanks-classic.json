@@ -1,0 +1,33 @@
+{
+  "id": "thanks-classic",
+  "category": "thanks",
+  "order": 1,
+  "name": "Classic Engraved",
+  "description": "Deep slate-navy and warm bronze stationery with a fine inner frame.",
+  "default_subject": "Thank you",
+  "default_title": "Thank You",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Thank you so much for your time, generosity, and thoughtfulness. I truly appreciated it.",
+    "It’s always a pleasure working and connecting with you."
+  ],
+  "default_closing": "With gratitude,",
+  "style": {
+    "outer_bg": "#eef0f2",
+    "card_bg": "#faf6ec",
+    "top_border": "#1b3b5a",
+    "bottom_border": "#b29768",
+    "inner_frame": "#dad0b8",
+    "rule_color": "#c6b38b",
+    "ornament_side": "&#183;",
+    "ornament_side_color": "#6c7b88",
+    "ornament_center": "&#10022;",
+    "ornament_center_color": "#1b3b5a",
+    "title_color": "#1b3b5a",
+    "title_italic": true,
+    "subtitle_color": "#556878",
+    "body_color": "#203746",
+    "footer_rule": "#cbb994"
+  }
+}

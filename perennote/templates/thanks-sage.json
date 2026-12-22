@@ -1,0 +1,32 @@
+{
+  "id": "thanks-sage",
+  "category": "thanks",
+  "order": 3,
+  "name": "Sage & Ivory",
+  "description": "Calm botanical sage-green and warm sand stationery.",
+  "default_subject": "Many thanks",
+  "default_title": "Many Thanks",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Just a quick note to say thank you again. I’m genuinely grateful for your help and perspective.",
+    "Let’s stay in touch."
+  ],
+  "default_closing": "Warmly,",
+  "style": {
+    "outer_bg": "#eef1ee",
+    "card_bg": "#faf6ec",
+    "top_border": "#29564a",
+    "bottom_border": "#b8a47c",
+    "rule_color": "#c6b592",
+    "ornament_side": "&#183;",
+    "ornament_side_color": "#8b7f66",
+    "ornament_center": "&#10048;",
+    "ornament_center_color": "#29564a",
+    "title_color": "#29564a",
+    "title_italic": true,
+    "subtitle_color": "#586a62",
+    "body_color": "#203731",
+    "footer_rule": "#c7b898"
+  }
+}

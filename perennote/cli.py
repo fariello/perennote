@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Command-line interface for Perennote (import, export, dispatch, backup, restore, dev server)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+from . import backup as backup_mod
+from . import config as cfg_mod
+from . import db as db_mod
+from . import mailer
+from . import wsgi as wsgi_mod
+from . import xlsx_io
+
+
+class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+
+
+class QuietWSGIHandler(WSGIRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        sys.stderr.write(f"[perennote] {self.address_string()} - {format % args}\n")
+
+
+def create_dev_server(
+    host: str = "127.0.0.1",
+    port: int = 8855,
+    paths: cfg_mod.PerennotePaths | None = None,
+) -> WSGIServer:
+    state = wsgi_mod.PerennoteState(paths)
+    app = wsgi_mod.create_wsgi_app(state)
+    return make_server(
+        host,
+        port,
+        app,
+        server_class=ThreadingWSGIServer,
+        handler_class=QuietWSGIHandler,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="perennote", description="Perennote CLI")
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Private data directory (defaults to PERENNOTE_DATA_DIR or ./data).",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_imp = sub.add_parser("import-xlsx", help="Import Contacts and Directory from an .xlsx workbook.")
+    p_imp.add_argument("xlsx_path", type=Path)
+    p_imp.add_argument("--overwrite", action="store_true", help="Overwrite existing contacts on ID match.")
+
+    p_exp = sub.add_parser("export-xlsx", help="Export Contacts and Sent History to an .xlsx file.")
+    p_exp.add_argument("out_path", type=Path)
+
+    p_disp = sub.add_parser("dispatch", help="Send due scheduled emails.")
+    p_disp.add_argument("--dry-run", action="store_true")
+
+    p_bak = sub.add_parser("backup", help="Dump SQLite to snapshots/db-dump.sql, commit, and push data repo.")
+    p_bak.add_argument("--no-push", action="store_true")
+    p_bak.add_argument("--message", default=None)
+
+    p_rest = sub.add_parser("restore", help="Rebuild SQLite database from snapshots/db-dump.sql.")
+    p_rest.add_argument("--overwrite", action="store_true")
+
+    p_srv = sub.add_parser("serve", help="Run a local development HTTP server.")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8855)
+
+    args = parser.parse_args(argv)
+    paths = cfg_mod.PerennotePaths.from_data_dir(args.data_dir)
+    paths.ensure_dirs()
+
+    if args.cmd == "import-xlsx":
+        stats = xlsx_io.import_workbook(args.xlsx_path, paths.db_path, overwrite_existing=args.overwrite)
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "export-xlsx":
+        out = xlsx_io.export_workbook(paths.db_path, args.out_path)
+        print(f"Exported workbook to {out}")
+        return 0
+
+    if args.cmd == "dispatch":
+        results = mailer.dispatch_due_scheduled(paths, dry_run=args.dry_run)
+        for item in results:
+            err = f" ({item['error']})" if item.get("error") else ""
+            print(f"[perennote-dispatcher] {item['id']} -> {item.get('to')}: {item['status']}{err}", flush=True)
+        return 0
+
+    if args.cmd == "backup":
+        res = backup_mod.backup_data_repo(paths, push=not args.no_push, message=args.message)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "restore":
+        sql_path = paths.snapshots_dir / "db-dump.sql"
+        out = db_mod.restore_from_sql(sql_path, paths.db_path, overwrite=args.overwrite)
+        print(f"Restored database to {out}")
+        return 0
+
+    if args.cmd == "serve":
+        httpd = create_dev_server(args.host, args.port, paths)
+        print(f"Perennote dev server listening on http://{args.host}:{args.port}/", flush=True)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\nShutting down.", flush=True)
+        finally:
+            httpd.server_close()
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,32 @@
+{
+  "id": "birthday-botanical",
+  "category": "birthday",
+  "order": 4,
+  "name": "Botanical Laurel",
+  "description": "Engraved laurel sprigs and golden starburst medallion in pine and brass.",
+  "default_subject": "Celebrating your birthday",
+  "default_title": "Celebrating You",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Wishing you a joyful birthday and a year ahead filled with peace, good health, and moments worth savoring.",
+    "So glad to have you in my corner."
+  ],
+  "default_closing": "Warmly,",
+  "style": {
+    "outer_bg": "#edf1ee",
+    "card_bg": "#faf6ec",
+    "top_border": "#245448",
+    "bottom_border": "#b89347",
+    "inner_frame": "#d5c7a3",
+    "emblem_png": "emblem-birthday-laurel.png",
+    "emblem_width": 168,
+    "emblem_height": 67,
+    "emblem_alt": "Botanical laurel",
+    "title_color": "#245448",
+    "title_italic": true,
+    "subtitle_color": "#62583d",
+    "body_color": "#203630",
+    "footer_rule": "#cbb992"
+  }
+}

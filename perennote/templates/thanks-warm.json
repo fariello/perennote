@@ -1,0 +1,32 @@
+{
+  "id": "thanks-warm",
+  "category": "thanks",
+  "order": 2,
+  "name": "Warm Gratitude",
+  "description": "Muted claret and antique gold for personal expressions of appreciation.",
+  "default_subject": "With sincere thanks",
+  "default_title": "With Sincere Thanks",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "I wanted to send a proper note of thanks. Your kindness and support meant a great deal to me.",
+    "I hope I can return the favor soon."
+  ],
+  "default_closing": "Gratefully,",
+  "style": {
+    "outer_bg": "#f2efee",
+    "card_bg": "#faf6ec",
+    "top_border": "#7c343d",
+    "bottom_border": "#c2a56c",
+    "rule_color": "#cab07d",
+    "ornament_side": "&#10023;",
+    "ornament_side_color": "#b08c46",
+    "ornament_center": "&#10022;",
+    "ornament_center_color": "#7c343d",
+    "title_color": "#7c343d",
+    "title_italic": true,
+    "subtitle_color": "#6d5b49",
+    "body_color": "#2b2f36",
+    "footer_rule": "#ceb992"
+  }
+}

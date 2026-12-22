@@ -1,0 +1,32 @@
+{
+  "id": "personal-congrats",
+  "category": "personal",
+  "order": 3,
+  "name": "Congratulations",
+  "description": "Framed royal navy and champagne gold card with laurel crest for milestones.",
+  "default_subject": "Congratulations!",
+  "default_title": "Congratulations",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Heartiest congratulations on the wonderful news! It is so well deserved.",
+    "Wishing you continued success and happiness in this next chapter."
+  ],
+  "default_closing": "With every good wish,",
+  "style": {
+    "outer_bg": "#eceff4",
+    "card_bg": "#faf6ec",
+    "top_border": "#193761",
+    "bottom_border": "#b08b3c",
+    "inner_frame": "#d9c698",
+    "emblem_png": "emblem-birthday-laurel.png",
+    "emblem_width": 168,
+    "emblem_height": 67,
+    "emblem_alt": "Laurel crest",
+    "title_color": "#193761",
+    "title_italic": true,
+    "subtitle_color": "#58687a",
+    "body_color": "#203447",
+    "footer_rule": "#cebc93"
+  }
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Dispatch due scheduled Perennote emails
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PERENNOTE_DATA_DIR=%h/perennote-data
+WorkingDirectory=%h/perennote
+ExecStart=/usr/bin/python3 -m perennote.cli dispatch
+NoNewPrivileges=true
+PrivateTmp=true

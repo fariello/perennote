@@ -1,0 +1,32 @@
+{
+  "id": "birthday-cake",
+  "category": "birthday",
+  "order": 1,
+  "name": "Celebration Cake",
+  "description": "Engraved tiered birthday cake with three gold candles and hairline gold frame.",
+  "default_subject": "Happy Birthday!",
+  "default_title": "Happy Birthday",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Wishing you a truly wonderful birthday and a year ahead filled with good health, laughter, and great company.",
+    "I hope you get a chance to celebrate with the people you love."
+  ],
+  "default_closing": "Warmly,",
+  "style": {
+    "outer_bg": "#eceff4",
+    "card_bg": "#faf6ec",
+    "top_border": "#142c4c",
+    "bottom_border": "#b68d40",
+    "inner_frame": "#dbc79a",
+    "emblem_png": "emblem-birthday-cake.png",
+    "emblem_width": 168,
+    "emblem_height": 73,
+    "emblem_alt": "Birthday cake",
+    "title_color": "#142c4c",
+    "title_italic": true,
+    "subtitle_color": "#6b5a36",
+    "body_color": "#203447",
+    "footer_rule": "#d1be92"
+  }
+}

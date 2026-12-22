@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Perennote scheduled email dispatcher every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=1min
+AccuracySec=15s
+Unit=perennote-dispatcher.service
+
+[Install]
+WantedBy=timers.target

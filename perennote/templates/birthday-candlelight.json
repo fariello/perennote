@@ -1,0 +1,32 @@
+{
+  "id": "birthday-candlelight",
+  "category": "birthday",
+  "order": 2,
+  "name": "Candlelight & Gold",
+  "description": "Engraved gold-flamed taper candle emblem in sapphire navy and antique gold.",
+  "default_subject": "Happy Birthday!",
+  "default_title": "Happy Birthday",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Sending my warmest wishes on your birthday.",
+    "May the coming year bring you rewarding days, good health, and plenty of reasons to celebrate."
+  ],
+  "default_closing": "Warmly,",
+  "style": {
+    "outer_bg": "#edf0f5",
+    "card_bg": "#faf6ec",
+    "top_border": "#1b365d",
+    "bottom_border": "#b68d40",
+    "inner_frame": "#dac89e",
+    "emblem_png": "emblem-birthday-candle.png",
+    "emblem_width": 168,
+    "emblem_height": 73,
+    "emblem_alt": "Birthday candle",
+    "title_color": "#1b365d",
+    "title_italic": true,
+    "subtitle_color": "#55687d",
+    "body_color": "#203746",
+    "footer_rule": "#d0be94"
+  }
+}

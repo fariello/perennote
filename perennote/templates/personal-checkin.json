@@ -1,0 +1,32 @@
+{
+  "id": "personal-checkin",
+  "category": "personal",
+  "order": 2,
+  "name": "Thinking of You",
+  "description": "Quiet slate-blue and brushed brass stationery for personal check-ins.",
+  "default_subject": "Thinking of you",
+  "default_title": "Thinking of You",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "You crossed my mind today and I wanted to drop a quick note to see how things are going.",
+    "No rush at all to reply—just wanted to say hello and send my best."
+  ],
+  "default_closing": "Warmly,",
+  "style": {
+    "outer_bg": "#eef1f4",
+    "card_bg": "#faf6ec",
+    "top_border": "#2c4c63",
+    "bottom_border": "#b89d6b",
+    "rule_color": "#c8b38a",
+    "ornament_side": "&#10023;",
+    "ornament_side_color": "#b89d6b",
+    "ornament_center": "&#183;",
+    "ornament_center_color": "#2c4c63",
+    "title_color": "#2c4c63",
+    "title_italic": true,
+    "subtitle_color": "#5b6d7c",
+    "body_color": "#223745",
+    "footer_rule": "#cbb995"
+  }
+}

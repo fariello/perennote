@@ -1,0 +1,32 @@
+{
+  "id": "personal-correspondence",
+  "category": "personal",
+  "order": 1,
+  "name": "Classic Correspondence",
+  "description": "Classic correspondence card in deep navy and warm stone.",
+  "default_subject": "A quick note",
+  "default_title": "Warm Regards",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "I hope all is well with you.",
+    "It would be great to catch up sometime soon."
+  ],
+  "default_closing": "Warmly,",
+  "style": {
+    "outer_bg": "#f1f0ec",
+    "card_bg": "#faf6ec",
+    "top_border": "#0b3d5c",
+    "bottom_border": "#b5a88e",
+    "rule_color": "#c9bda5",
+    "ornament_side": "&#183;",
+    "ornament_side_color": "#6f7d87",
+    "ornament_center": "&#10022;",
+    "ornament_center_color": "#0b3d5c",
+    "title_color": "#0b3d5c",
+    "title_italic": false,
+    "subtitle_color": "#4c5f6e",
+    "body_color": "#203746",
+    "footer_rule": "#c9bda5"
+  }
+}

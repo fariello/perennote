@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly off-site backup of private Perennote data repository
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=5min
+Persistent=true
+Unit=perennote-backup.service
+
+[Install]
+WantedBy=timers.target

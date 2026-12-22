@@ -1,0 +1,32 @@
+{
+  "id": "holiday-evergreen",
+  "category": "holiday",
+  "order": 3,
+  "name": "Evergreen & Brass",
+  "description": "Deep forest green and antique brass in a clean modern-classic layout.",
+  "default_subject": "Happy Holidays",
+  "default_title": "Happy Holidays",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Sending warm holiday wishes and hoping this season brings you time to recharge with family and friends.",
+    "Looking forward to catching up in the year ahead."
+  ],
+  "default_closing": "Warmly,",
+  "style": {
+    "outer_bg": "#edf0ed",
+    "card_bg": "#faf6ec",
+    "top_border": "#1b4332",
+    "bottom_border": "#a67c37",
+    "rule_color": "#bfa065",
+    "ornament_side": "&#183;",
+    "ornament_side_color": "#a67c37",
+    "ornament_center": "&#10052;&#65038;",
+    "ornament_center_color": "#1b4332",
+    "title_color": "#1b4332",
+    "title_italic": true,
+    "subtitle_color": "#586b5e",
+    "body_color": "#20362e",
+    "footer_rule": "#c5b289"
+  }
+}

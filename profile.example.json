@@ -1,0 +1,39 @@
+{
+  "from_name": "Alex Example",
+  "from_email": "alex@example.com",
+  "default_bcc_email": "",
+  "location": "Boston, Massachusetts",
+  "signature_name": "Alex",
+  "signature_png": "assets/signature.png",
+  "default_footer": "personal",
+  "footers": {
+    "personal": {
+      "label": "Personal",
+      "name": "Alex Example",
+      "lines": [],
+      "links": [
+        {
+          "label": "alex@example.com",
+          "href": "mailto:alex@example.com",
+          "underline": false
+        },
+        {
+          "label": "+1 555-010-0100",
+          "href": "tel:+15550100100",
+          "underline": false
+        },
+        {
+          "label": "example.com",
+          "href": "https://example.com/",
+          "underline": true
+        }
+      ]
+    },
+    "none": {
+      "label": "None (signature image only)",
+      "name": "",
+      "lines": [],
+      "links": []
+    }
+  }
+}

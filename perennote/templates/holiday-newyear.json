@@ -1,0 +1,33 @@
+{
+  "id": "holiday-newyear",
+  "category": "holiday",
+  "order": 4,
+  "name": "New Year’s Toast",
+  "description": "Champagne gold and charcoal-navy stationery framed for New Year wishes.",
+  "default_subject": "Wishing you a wonderful New Year",
+  "default_title": "Happy New Year",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "Wishing you a joyful, healthy, and fulfilling year ahead.",
+    "I’m grateful for our connection and hope we have a chance to cross paths soon."
+  ],
+  "default_closing": "All the best,",
+  "style": {
+    "outer_bg": "#eeeff1",
+    "card_bg": "#faf6ec",
+    "top_border": "#a88435",
+    "bottom_border": "#1f2d3d",
+    "inner_frame": "#d9c698",
+    "rule_color": "#c8ab68",
+    "ornament_side": "&#10023;",
+    "ornament_side_color": "#a88435",
+    "ornament_center": "&#10035;",
+    "ornament_center_color": "#1f2d3d",
+    "title_color": "#1f2d3d",
+    "title_italic": true,
+    "subtitle_color": "#6b5a34",
+    "body_color": "#223242",
+    "footer_rule": "#cebc93"
+  }
+}

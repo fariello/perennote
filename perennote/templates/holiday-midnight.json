@@ -1,0 +1,33 @@
+{
+  "id": "holiday-midnight",
+  "category": "holiday",
+  "order": 2,
+  "name": "Midnight Star",
+  "description": "Deep winter midnight navy and brushed gold with an engraved hairline frame.",
+  "default_subject": "Warmest holiday wishes",
+  "default_title": "Warmest Holiday Wishes",
+  "default_subtitle": "{location} · {month_year}",
+  "default_salutation": "Dear Friend,",
+  "default_paragraphs": [
+    "As the year winds down, I wanted to send a quiet note of appreciation and warm wishes for the season.",
+    "May the holidays bring you rest, good company, and a bright start to the year ahead."
+  ],
+  "default_closing": "With every good wish,",
+  "style": {
+    "outer_bg": "#eaeef3",
+    "card_bg": "#faf6ec",
+    "top_border": "#162d4c",
+    "bottom_border": "#b89b5e",
+    "inner_frame": "#d7c59c",
+    "rule_color": "#c6ae7a",
+    "ornament_side": "&#10023;",
+    "ornament_side_color": "#162d4c",
+    "ornament_center": "&#10022;",
+    "ornament_center_color": "#b08a3e",
+    "title_color": "#162d4c",
+    "title_italic": true,
+    "subtitle_color": "#4f6277",
+    "body_color": "#203447",
+    "footer_rule": "#cbb78c"
+  }
+}
