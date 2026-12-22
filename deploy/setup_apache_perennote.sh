@@ -32,6 +32,10 @@ if [[ -z "${VHOST_CONF}" || -z "${DATA_DIR}" ]]; then
     exit 2
 fi
 
+if [[ "${VHOST_CONF}" != */* && -f "/etc/apache2/sites-available/${VHOST_CONF}" ]]; then
+    VHOST_CONF="/etc/apache2/sites-available/${VHOST_CONF}"
+fi
+
 if [[ ! -f "${VHOST_CONF}" ]]; then
     echo "ERROR: Apache vhost not found: ${VHOST_CONF}" >&2
     exit 1
@@ -40,6 +44,7 @@ if [[ ! -d "${DATA_DIR}" ]]; then
     echo "ERROR: Data directory not found: ${DATA_DIR}" >&2
     exit 1
 fi
+DATA_DIR="$(cd "${DATA_DIR}" && pwd -P)"
 
 OWNER_USER="$(stat -c '%U' "${DATA_DIR}")"
 OWNER_GROUP="$(stat -c '%G' "${DATA_DIR}")"
