@@ -13,6 +13,39 @@ data/
 preview-*.png
 .pytest_cache/
 
+# Credentials and keys
+.env*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+.netrc
+.npmrc
+.pypirc
+service-account*.json
+credentials*.json
+
+# agent-workflows working material (local-only; do not commit)
+.aw/workflow-artifacts/
+
+# Python build, coverage, and tool caches
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# OS and editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
 # agent-workflows installer local backups
 .agent-workflows-installer-backups/
 

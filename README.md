@@ -113,3 +113,7 @@ python3 -m perennote.cli --data-dir ~/perennote-data restore
 ```sh
 python3 -m unittest discover -s tests -v
 ```
+
+## License
+
+Copyright (C) 2026 Gabriele Fariello. Perennote is licensed under the GNU Affero General Public License v3.0. See `LICENSE` for the full license text and `NOTICE` for copyright and attribution terms.

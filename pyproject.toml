@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perennote"
+version = "1.0.0"
+description = "Self-hosted personal relationship management (PRM) and correspondence studio"
+readme = "README.md"
+license = "AGPL-3.0-only"
+requires-python = ">=3.11"
+authors = [
+  { name = "Gabriele Fariello" },
+]
+dependencies = [
+  "openpyxl>=3.1,<4",
+]
+
+[project.optional-dependencies]
+ui-test = [
+  "playwright>=1.40",
+]
+
+[project.scripts]
+perennote = "perennote.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["perennote*"]
+
+[tool.setuptools.package-data]
+perennote = ["static/*", "templates/*.json", "assets/*.png"]

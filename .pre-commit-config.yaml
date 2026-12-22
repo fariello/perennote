@@ -1,0 +1,63 @@
+# Pre-commit hooks (created by agent-workflows). If you already use pre-commit, MERGE the
+# hooks below into your existing .pre-commit-config.yaml instead of this file.
+repos:
+  # Local guard: no local leaks (identifying info) in TRACKED files. Scans the whole tracked
+  # tree (not just staged files) via the packaged agent_workflows engine, so it cannot be
+  # bypassed by staging a subset; runs once per commit. Requires agent_workflows importable in
+  # the hook environment (language: system uses the active Python).
+  - repo: local
+    hooks:
+      - id: local-leaks
+        name: no local leaks in tracked files
+        entry: python3 -m agent_workflows check-local-leaks
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # Local prevention: refuse a raw (non-finalize) plan->executed commit (hand-edited status or
+      # git mv into executed/ that bypasses `aw ipd finalize`). Best-effort/local only (skippable
+      # with --no-verify); the deterministic backstop is `aw check`/`aw doctor`. No CI enforcement.
+      - id: ipd-executed-transition-gate
+        name: no raw plan->executed commit (use aw ipd finalize)
+        entry: python3 -m agent_workflows ipd-executed-gate
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # Local prevention: flag a raw (untooled) INTERMEDIATE plan status change (a status flip
+      # with no matching tool-authored metadata log event). Sibling of the executed-transition gate above.
+      # Best-effort/local only (--no-verify bypasses it); the backstop is `aw check`/`aw doctor`. No CI.
+      - id: ipd-status-untooled-gate
+        name: no untooled plan status change (use aw set)
+        entry: python3 -m agent_workflows ipd-status-untooled-gate
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # Local prevention (spec 45xew-rij49 4.8): refuse a staged non-append or invalid change to
+      # `.aw/records/meta/*.jsonl`. Delegates to `artifact_meta.check_staged_log_append`.
+      # Best-effort/local only (--no-verify bypasses it); the portable authority is `aw check meta`.
+      - id: meta-log-append-gate
+        name: metadata event logs are append-only (use aw tools)
+        entry: python3 -m agent_workflows meta-log-append-gate
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # Local secret scan using the installed gitleaks binary (no Go toolchain required).
+      - id: gitleaks-staged
+        name: detect hardcoded secrets (gitleaks)
+        entry: gitleaks protect --staged --redact
+        language: system
+        pass_filenames: false
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=500"]
+      - id: check-yaml
+      - id: check-json
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: ["--markdown-linebreak-ext=md"]
