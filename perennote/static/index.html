@@ -358,8 +358,32 @@ input:focus, select:focus, textarea:focus {
   flex: 1;
   justify-content: flex-end;
 }
-.filter-inputs select { width: auto; min-width: 125px; padding: 0.34rem 0.5rem; font-size: 0.82rem; }
-.filter-inputs input[type="search"] { width: 210px; padding: 0.34rem 0.55rem; font-size: 0.83rem; }
+.filter-inputs select { width: auto; min-width: 120px; padding: 0.34rem 0.5rem; font-size: 0.82rem; }
+.search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.search-wrap input[type="search"] {
+  width: 250px;
+  padding: 0.34rem 1.8rem 0.34rem 0.6rem;
+  font-size: 0.84rem;
+}
+.search-clear {
+  position: absolute;
+  right: 0.32rem;
+  border: 0;
+  background: transparent;
+  color: var(--ink-faint);
+  font-size: 0.95rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0.15rem 0.3rem;
+  border-radius: 3px;
+  display: none;
+}
+.search-clear.show { display: inline-block; }
+.search-clear:hover { background: var(--panel); color: var(--ink); }
 
 .triage-grid {
   display: grid;
@@ -893,7 +917,11 @@ iframe#sentViewFrame {
           <option value="yes">Has email</option>
           <option value="no">Missing email</option>
         </select>
-        <input id="contactSearchInput" type="search" placeholder="Search name, org, notes..." aria-label="Search contacts">
+        <span class="search-wrap">
+          <input id="contactSearchInput" type="search" placeholder="Live search (press /): name, org, notes..." aria-label="Search contacts" autocomplete="off">
+          <button type="button" class="search-clear" id="clearSearchBtn" title="Clear search (Esc)" aria-label="Clear search">&times;</button>
+        </span>
+        <button type="button" class="btn btn-ghost btn-sm" id="resetFiltersBtn" style="display:none;">Reset filters</button>
         <button type="button" class="btn btn-secondary btn-sm" id="newContactBtn">+ New Contact</button>
       </div>
     </div>
@@ -923,6 +951,7 @@ iframe#sentViewFrame {
               <div class="contact-submeta" id="cdSubmeta"></div>
             </div>
             <div class="actions">
+              <span class="pill pill-warn" id="cdDirtyPill" style="display:none;">Unsaved</span>
               <span class="wave-badge" id="cdWaveBadge"></span>
               <span class="status-badge" id="cdDecisionBadge"></span>
               <span class="pill pill-info" id="cdIdPill"></span>
@@ -931,50 +960,42 @@ iframe#sentViewFrame {
 
           <div class="ext-links" id="cdExternalLinks"></div>
 
-          <div class="private-box" id="cdPrivateContext">
-            <div class="private-box-head">
-              <span class="section-title">Private Context</span>
-              <span class="private-tag">Private &middot; Never Sent</span>
+          <div class="card-section" style="margin-top:0.8rem;padding-top:0.8rem;border-top:1px solid var(--rule);">
+            <div class="section-head">
+              <span class="section-title">Identity, Role &amp; Outreach</span>
             </div>
-            <div class="ctx-row" id="ctxHistoryRow">
-              <div class="ctx-label"><span>How we know each other</span></div>
-              <div class="ctx-text" id="cdHistory"></div>
-            </div>
-            <div class="ctx-row" id="ctxIdeaRow">
-              <div class="ctx-label">
-                <span>Suggested Note Idea</span>
-                <button type="button" class="btn btn-ghost btn-sm" id="copyIdeaBtn">Copy to Approved detail</button>
-              </div>
-              <div class="ctx-text" id="cdNoteIdea"></div>
-            </div>
-            <div class="ctx-row" id="ctxCommentRow" style="display:none;">
-              <div class="ctx-label">
-                <span>Alternate Draft Ideas (Sheet Comment)</span>
-                <button type="button" class="btn btn-ghost btn-sm" id="copyCommentBtn">Copy to Approved detail</button>
-              </div>
-              <div class="ctx-text" id="cdNoteComment"></div>
-            </div>
-            <div class="ctx-row" id="ctxMetaRow" style="display:none;">
-              <div class="ctx-label"><span>Source &amp; Evidence</span></div>
-              <div class="ctx-text" id="cdSourceEvidence"></div>
-            </div>
-          </div>
 
-          <div class="card-section">
             <div class="row-3">
               <div class="field">
-                <label for="cEmailInput">Email</label>
-                <input id="cEmailInput" type="email" placeholder="person@example.com">
+                <label for="cNameInput">Full Name</label>
+                <input id="cNameInput" type="text" placeholder="Full Name">
               </div>
               <div class="field">
                 <label for="cSalutationInput">Salutation name (Dear ...)</label>
                 <input id="cSalutationInput" type="text" placeholder="First name">
               </div>
-              <div class="field" style="display:flex;align-items:end;padding-bottom:0.42rem;">
-                <label class="check-label">
-                  <input id="cVerifiedCheck" type="checkbox">
-                  Email verified
-                </label>
+              <div class="field">
+                <label for="cEmailInput">Email</label>
+                <input id="cEmailInput" type="email" placeholder="person@example.com">
+              </div>
+            </div>
+
+            <div class="row-4">
+              <div class="field">
+                <label for="cPositionInput">Title / Position</label>
+                <input id="cPositionInput" type="text" placeholder="Role or title">
+              </div>
+              <div class="field">
+                <label for="cAffiliationInput">Organization / Place of Work</label>
+                <input id="cAffiliationInput" type="text" placeholder="Company or institution">
+              </div>
+              <div class="field">
+                <label for="cCircleInput">Circle</label>
+                <input id="cCircleInput" type="text" placeholder="Colleagues, Friends, ...">
+              </div>
+              <div class="field">
+                <label for="cGeographyInput">Geography</label>
+                <input id="cGeographyInput" type="text" placeholder="City, State">
               </div>
             </div>
 
@@ -1011,9 +1032,39 @@ iframe#sentViewFrame {
               </div>
             </div>
 
+            <div style="margin-top:0.2rem;">
+              <label class="check-label">
+                <input id="cVerifiedCheck" type="checkbox">
+                Email verified
+              </label>
+            </div>
+          </div>
+
+          <div class="private-box" id="cdPrivateContext">
+            <div class="private-box-head">
+              <span class="section-title">Private Context</span>
+              <span class="private-tag">Private &middot; Never Sent</span>
+            </div>
+
             <div class="field">
-              <label for="cApprovedDetailInput">Approved Card Detail (safe to include in card)</label>
-              <textarea id="cApprovedDetailInput" rows="4" placeholder="Write or refine the personal note you want to include in their card..."></textarea>
+              <label for="cHistoryInput">How we know each other</label>
+              <textarea id="cHistoryInput" class="sans-notes" rows="3" placeholder="Relationship history, how you met, shared context..."></textarea>
+            </div>
+
+            <div class="field">
+              <div class="ctx-label">
+                <label for="cNoteIdeaInput" style="margin:0;">Suggested Note Idea</label>
+                <button type="button" class="btn btn-ghost btn-sm" id="copyIdeaBtn">Copy to Approved detail</button>
+              </div>
+              <textarea id="cNoteIdeaInput" class="sans-notes" rows="2" placeholder="Drafting angle or idea..."></textarea>
+            </div>
+
+            <div class="field">
+              <div class="ctx-label">
+                <label for="cNoteCommentInput" style="margin:0;">Alternate Draft Ideas (Sheet Comment)</label>
+                <button type="button" class="btn btn-ghost btn-sm" id="copyCommentBtn">Copy to Approved detail</button>
+              </div>
+              <textarea id="cNoteCommentInput" class="sans-notes" rows="2" placeholder="Alternate angles or comments..."></textarea>
             </div>
 
             <div class="row-2">
@@ -1026,8 +1077,69 @@ iframe#sentViewFrame {
                 <textarea id="cFollowupPlanInput" class="sans-notes" rows="3"></textarea>
               </div>
             </div>
+          </div>
 
-            <div class="actions" style="margin-top:0.8rem;justify-content:space-between;">
+          <div class="card-section">
+            <div class="field">
+              <label for="cApprovedDetailInput">Approved Card Detail (safe to include in card)</label>
+              <textarea id="cApprovedDetailInput" rows="4" placeholder="Write or refine the personal note you want to include in their card..."></textarea>
+            </div>
+
+            <details id="contactMetaDetails" class="smtp-box" style="margin-top:0.75rem;">
+              <summary id="contactMetaSummary">Sources, Evidence, Links &amp; Dates</summary>
+              <div class="smtp-inner">
+                <div class="row-2">
+                  <div class="field">
+                    <label for="cAddressSourceInput">Address Source</label>
+                    <input id="cAddressSourceInput" type="text" placeholder="Gmail, LinkedIn, ...">
+                  </div>
+                  <div class="field">
+                    <label for="cAddressSourceUrlInput">Address Source URL</label>
+                    <input id="cAddressSourceUrlInput" type="text" placeholder="https://...">
+                  </div>
+                </div>
+                <div class="row-2">
+                  <div class="field">
+                    <label for="cEvidenceInput">Evidence</label>
+                    <input id="cEvidenceInput" type="text" placeholder="Thread count, notes, ...">
+                  </div>
+                  <div class="field">
+                    <label for="cEvidenceUrlInput">Evidence URL</label>
+                    <input id="cEvidenceUrlInput" type="text" placeholder="https://...">
+                  </div>
+                </div>
+                <div class="row-3">
+                  <div class="field">
+                    <label for="cGmailUrlInput">Gmail Thread URL</label>
+                    <input id="cGmailUrlInput" type="text" placeholder="https://mail.google.com/...">
+                  </div>
+                  <div class="field">
+                    <label for="cLinkedinUrlInput">LinkedIn Profile URL</label>
+                    <input id="cLinkedinUrlInput" type="text" placeholder="https://www.linkedin.com/in/...">
+                  </div>
+                  <div class="field">
+                    <label for="cPrivateNotesUrlInput">Private Notes URL</label>
+                    <input id="cPrivateNotesUrlInput" type="text" placeholder="https://...">
+                  </div>
+                </div>
+                <div class="row-3">
+                  <div class="field">
+                    <label for="cConnectedDateInput">Connected Date</label>
+                    <input id="cConnectedDateInput" type="text" placeholder="YYYY-MM-DD">
+                  </div>
+                  <div class="field">
+                    <label for="cLatestSampleInput">Latest Sample</label>
+                    <input id="cLatestSampleInput" type="text" placeholder="YYYY-MM-DD or note">
+                  </div>
+                  <div class="field">
+                    <label for="cSentOnInput">Last Sent On</label>
+                    <input id="cSentOnInput" type="text" placeholder="YYYY-MM-DD">
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <div class="actions" style="margin-top:0.85rem;justify-content:space-between;">
               <div class="actions">
                 <button type="button" class="btn btn-primary" id="saveContactBtn">Save Contact</button>
                 <button type="button" class="btn btn-ghost" id="holdContactBtn">Hold</button>
@@ -1379,10 +1491,12 @@ const state = {
   mode: 'contacts',
   config: null,
   summary: { total: 0, waves: {}, decisions: {}, circles: [], directory_total: 0 },
+  allContacts: [],
   contacts: [],
   selectedContactId: '',
   selectedContact: null,
   contactDirty: false,
+  contactFetchSeq: 0,
   filters: { wave: '', decision: '', circle: '', has_email: '', q: '' },
   directory: [],
   categories: [
@@ -1541,7 +1655,7 @@ function renderSummaryControls() {
     btn.onclick = () => {
       state.filters.wave = w.key;
       renderSummaryControls();
-      loadContacts();
+      applyContactFilters();
     };
     pillWrap.append(btn);
   }
@@ -1562,33 +1676,99 @@ function renderSummaryControls() {
   }
 }
 
-async function loadContacts(selectId = null) {
-  const params = new URLSearchParams();
-  if (state.filters.wave) params.set('wave', state.filters.wave);
-  if (state.filters.decision) params.set('decision', state.filters.decision);
-  if (state.filters.circle) params.set('circle', state.filters.circle);
-  if (state.filters.has_email) params.set('has_email', state.filters.has_email);
-  if (state.filters.q) params.set('q', state.filters.q);
+function setContactDirty(dirty) {
+  state.contactDirty = Boolean(dirty);
+  const pill = el('cdDirtyPill');
+  if (pill) pill.style.display = state.contactDirty ? 'inline-flex' : 'none';
+}
 
+function buildSearchHaystack(c) {
+  return [
+    c.name, c.email, c.salutation_name, c.affiliation, c.position,
+    c.circle, c.geography, c.history, c.note_idea, c.note_idea_comment,
+    c.approved_detail, c.private_notes, c.followup_plan,
+    c.address_source, c.evidence, c.id
+  ].filter(Boolean).join('\n').toLowerCase();
+}
+
+function scoreContactMatch(c, fullQuery, tokens) {
+  const hay = c._haystack || buildSearchHaystack(c);
+  for (const tok of tokens) {
+    if (!hay.includes(tok)) return -1;
+  }
+  const nameLower = (c.name || '').toLowerCase();
+  if (nameLower.startsWith(fullQuery)) return 0;
+  if (nameLower.includes(fullQuery)) return 1;
+  const nameWords = nameLower.split(/\s+/);
+  if (tokens.every(t => nameWords.some(w => w.startsWith(t)))) return 1;
+  const core = `${c.email || ''} ${c.affiliation || ''} ${c.position || ''} ${c.circle || ''}`.toLowerCase();
+  if (tokens.every(t => core.includes(t))) return 2;
+  return 3;
+}
+
+function updateFilterResetVisibility() {
+  const f = state.filters;
+  const hasSearch = Boolean(f.q);
+  const hasAny = Boolean(f.wave || f.decision || f.circle || f.has_email || f.q);
+  el('clearSearchBtn').classList.toggle('show', hasSearch);
+  el('resetFiltersBtn').style.display = hasAny ? 'inline-flex' : 'none';
+}
+
+function applyContactFilters(selectId = null) {
+  const f = state.filters;
+  updateFilterResetVisibility();
+  const qLower = (f.q || '').trim().toLowerCase();
+  const tokens = qLower ? qLower.split(/\s+/).filter(Boolean) : [];
+
+  const matched = [];
+  for (let i = 0; i < state.allContacts.length; i++) {
+    const c = state.allContacts[i];
+    if (f.wave && c.wave !== f.wave) continue;
+    if (f.decision && c.decision !== f.decision) continue;
+    if (f.circle && c.circle !== f.circle) continue;
+    if (f.has_email === 'yes' && !(c.email || '').trim()) continue;
+    if (f.has_email === 'no' && (c.email || '').trim()) continue;
+    if (tokens.length) {
+      const rank = scoreContactMatch(c, qLower, tokens);
+      if (rank < 0) continue;
+      matched.push({ c, rank, idx: i });
+    } else {
+      matched.push({ c, rank: 0, idx: i });
+    }
+  }
+  if (tokens.length) {
+    matched.sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx));
+  }
+  state.contacts = matched.map(m => m.c);
+  renderContactQueue();
+
+  const targetId = selectId !== null ? selectId : state.selectedContactId;
+  if (targetId && state.contacts.some(c => c.id === targetId)) {
+    if (selectId !== null || !state.selectedContact || state.selectedContact.id !== targetId) {
+      selectContact(targetId);
+    }
+  } else if (state.contacts.length) {
+    selectContact(state.contacts[0].id);
+  } else {
+    state.selectedContactId = '';
+    state.selectedContact = null;
+    setContactDirty(false);
+    el('contactEmptyState').style.display = 'block';
+    el('contactDetailForm').style.display = 'none';
+  }
+}
+
+async function loadContacts(selectId = null) {
   try {
-    const qs = params.toString();
-    const data = await api(`./api/contacts${qs ? '?' + qs : ''}`);
-    state.contacts = data.contacts || [];
+    const data = await api('./api/contacts');
+    const list = data.contacts || [];
+    for (const c of list) {
+      c._haystack = buildSearchHaystack(c);
+    }
+    state.allContacts = list;
     if (data.summary) state.summary = data.summary;
     renderSummaryControls();
-    renderContactQueue();
-
-    const targetId = selectId !== null ? selectId : state.selectedContactId;
-    if (targetId && state.contacts.some(c => c.id === targetId)) {
-      await selectContact(targetId);
-    } else if (state.contacts.length) {
-      await selectContact(state.contacts[0].id);
-    } else {
-      state.selectedContactId = '';
-      state.selectedContact = null;
-      el('contactEmptyState').style.display = 'block';
-      el('contactDetailForm').style.display = 'none';
-    }
+    applyContactFilters(selectId);
   } catch (err) {
     showBanner(`Could not load contacts: ${err.message}`, 'err');
   }
@@ -1596,8 +1776,7 @@ async function loadContacts(selectId = null) {
 
 function renderContactQueue() {
   const list = el('contactQueueList');
-  list.replaceChildren();
-  const total = state.summary.total || state.contacts.length;
+  const total = state.summary.total || state.allContacts.length;
   el('queueCountLabel').textContent = `Showing ${state.contacts.length} of ${total}`;
 
   if (!state.contacts.length) {
@@ -1606,10 +1785,11 @@ function renderContactQueue() {
     empty.style.color = 'var(--ink-faint)';
     empty.style.fontSize = '0.84rem';
     empty.textContent = 'No contacts match these filters.';
-    list.append(empty);
+    list.replaceChildren(empty);
     return;
   }
 
+  const frag = document.createDocumentFragment();
   for (const c of state.contacts) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -1648,8 +1828,9 @@ function renderContactQueue() {
 
     btn.append(top, sub);
     btn.onclick = () => selectContact(c.id);
-    list.append(btn);
+    frag.append(btn);
   }
+  list.replaceChildren(frag);
 }
 
 async function selectContact(cid) {
@@ -1657,20 +1838,30 @@ async function selectContact(cid) {
   document.querySelectorAll('.queue-item').forEach(item => {
     item.classList.toggle('selected', item.dataset.cid === cid);
   });
+  const localMatch = state.allContacts.find(c => c.id === cid);
+  if (localMatch) {
+    state.selectedContact = localMatch;
+    setContactDirty(false);
+    renderContactDetail(localMatch, [], []);
+  }
+  const seq = ++state.contactFetchSeq;
   try {
     const data = await api(`./api/contacts/${encodeURIComponent(cid)}`);
+    if (seq !== state.contactFetchSeq) return;
+    data.contact._haystack = buildSearchHaystack(data.contact);
     state.selectedContact = data.contact;
-    state.contactDirty = false;
+    const allIdx = state.allContacts.findIndex(c => c.id === data.contact.id);
+    if (allIdx >= 0) state.allContacts[allIdx] = data.contact;
+    setContactDirty(false);
     renderContactDetail(data.contact, data.scheduled_jobs || [], data.sent_messages || []);
   } catch (err) {
-    showBanner(`Could not load contact: ${err.message}`, 'err');
+    if (seq === state.contactFetchSeq) {
+      showBanner(`Could not load contact: ${err.message}`, 'err');
+    }
   }
 }
 
-function renderContactDetail(c, scheduledJobs, sentMessages) {
-  el('contactEmptyState').style.display = 'none';
-  el('contactDetailForm').style.display = 'block';
-
+function renderContactHeaderAndLinks(c) {
   el('cdName').textContent = c.name;
   const metaParts = [c.position, c.affiliation, c.circle].filter(Boolean);
   el('cdMeta').textContent = metaParts.join(' · ');
@@ -1714,37 +1905,50 @@ function renderContactDetail(c, scheduledJobs, sentMessages) {
   }
   linksWrap.style.display = linkList.length ? 'flex' : 'none';
 
-  el('cdHistory').textContent = c.history || '(none recorded)';
-  el('cdNoteIdea').textContent = c.note_idea || '(none recorded)';
-  el('copyIdeaBtn').style.display = c.note_idea ? 'inline-flex' : 'none';
+  const summaryBits = [];
+  if (c.address_source) summaryBits.push(c.address_source);
+  if (c.evidence) summaryBits.push(c.evidence);
+  el('contactMetaSummary').textContent = summaryBits.length
+    ? `Sources, Evidence, Links & Dates (${summaryBits.join(' · ')})`
+    : 'Sources, Evidence, Links & Dates';
+}
 
-  if (c.note_idea_comment) {
-    el('ctxCommentRow').style.display = 'block';
-    el('cdNoteComment').textContent = c.note_idea_comment;
-  } else {
-    el('ctxCommentRow').style.display = 'none';
-  }
+function renderContactDetail(c, scheduledJobs, sentMessages) {
+  el('contactEmptyState').style.display = 'none';
+  el('contactDetailForm').style.display = 'block';
 
-  const srcBits = [];
-  if (c.address_source) srcBits.push(`Address source: ${c.address_source}`);
-  if (c.evidence) srcBits.push(`Evidence: ${c.evidence}`);
-  if (srcBits.length) {
-    el('ctxMetaRow').style.display = 'block';
-    el('cdSourceEvidence').textContent = srcBits.join(' | ');
-  } else {
-    el('ctxMetaRow').style.display = 'none';
-  }
+  renderContactHeaderAndLinks(c);
 
+  el('cNameInput').value = c.name || '';
   el('cEmailInput').value = c.email || '';
   el('cSalutationInput').value = c.salutation_name || '';
   el('cVerifiedCheck').checked = Boolean(c.email_verified);
+  el('cPositionInput').value = c.position || '';
+  el('cAffiliationInput').value = c.affiliation || '';
+  el('cCircleInput').value = c.circle || '';
+  el('cGeographyInput').value = c.geography || '';
   el('cWaveSelect').value = c.wave || '';
   el('cDecisionSelect').value = c.decision || 'Review';
   el('cBirthdayInput').value = c.birthday || '';
   el('cFollowupDateInput').value = c.follow_up_date || '';
+
+  el('cHistoryInput').value = c.history || '';
+  el('cNoteIdeaInput').value = c.note_idea || '';
+  el('cNoteCommentInput').value = c.note_idea_comment || '';
   el('cApprovedDetailInput').value = c.approved_detail || '';
   el('cPrivateNotesInput').value = c.private_notes || '';
   el('cFollowupPlanInput').value = c.followup_plan || '';
+
+  el('cAddressSourceInput').value = c.address_source || '';
+  el('cAddressSourceUrlInput').value = c.address_source_url || '';
+  el('cEvidenceInput').value = c.evidence || '';
+  el('cEvidenceUrlInput').value = c.evidence_url || '';
+  el('cGmailUrlInput').value = c.gmail_url || '';
+  el('cLinkedinUrlInput').value = c.linkedin_url || '';
+  el('cPrivateNotesUrlInput').value = c.private_notes_url || '';
+  el('cConnectedDateInput').value = c.connected_date || '';
+  el('cLatestSampleInput').value = c.latest_sample || '';
+  el('cSentOnInput').value = c.sent_on || '';
 
   renderContactCorrespondence(scheduledJobs, sentMessages);
 }
@@ -1818,22 +2022,45 @@ function renderContactCorrespondence(scheduledJobs, sentMessages) {
 
 function readContactEdits() {
   return {
+    name: el('cNameInput').value.trim(),
     email: el('cEmailInput').value.trim(),
     salutation_name: el('cSalutationInput').value.trim(),
     email_verified: el('cVerifiedCheck').checked,
+    position: el('cPositionInput').value.trim(),
+    affiliation: el('cAffiliationInput').value.trim(),
+    circle: el('cCircleInput').value.trim(),
+    geography: el('cGeographyInput').value.trim(),
     wave: el('cWaveSelect').value,
     decision: el('cDecisionSelect').value,
     birthday: el('cBirthdayInput').value.trim(),
     follow_up_date: el('cFollowupDateInput').value.trim(),
+    history: el('cHistoryInput').value.trim(),
+    note_idea: el('cNoteIdeaInput').value.trim(),
+    note_idea_comment: el('cNoteCommentInput').value.trim(),
     approved_detail: el('cApprovedDetailInput').value.trim(),
     private_notes: el('cPrivateNotesInput').value.trim(),
-    followup_plan: el('cFollowupPlanInput').value.trim()
+    followup_plan: el('cFollowupPlanInput').value.trim(),
+    address_source: el('cAddressSourceInput').value.trim(),
+    address_source_url: el('cAddressSourceUrlInput').value.trim(),
+    evidence: el('cEvidenceInput').value.trim(),
+    evidence_url: el('cEvidenceUrlInput').value.trim(),
+    gmail_url: el('cGmailUrlInput').value.trim(),
+    linkedin_url: el('cLinkedinUrlInput').value.trim(),
+    private_notes_url: el('cPrivateNotesUrlInput').value.trim(),
+    connected_date: el('cConnectedDateInput').value.trim(),
+    latest_sample: el('cLatestSampleInput').value.trim(),
+    sent_on: el('cSentOnInput').value.trim()
   };
 }
 
 async function saveCurrentContact(overrideDecision = null, advanceAfter = false) {
   if (!state.selectedContactId) return null;
   const payload = readContactEdits();
+  if (!payload.name) {
+    showBanner('Contact Full Name cannot be empty.', 'err');
+    el('cNameInput').focus();
+    return null;
+  }
   if (overrideDecision) {
     payload.decision = overrideDecision;
     el('cDecisionSelect').value = overrideDecision;
@@ -1844,21 +2071,27 @@ async function saveCurrentContact(overrideDecision = null, advanceAfter = false)
       headers: HEADERS,
       body: JSON.stringify(payload)
     });
+    data.contact._haystack = buildSearchHaystack(data.contact);
     state.selectedContact = data.contact;
-    state.contactDirty = false;
+    setContactDirty(false);
     if (data.summary) state.summary = data.summary;
-    const idx = state.contacts.findIndex(c => c.id === data.contact.id);
-    if (idx >= 0) state.contacts[idx] = data.contact;
+    const allIdx = state.allContacts.findIndex(c => c.id === data.contact.id);
+    if (allIdx >= 0) state.allContacts[allIdx] = data.contact;
     renderSummaryControls();
-    renderContactQueue();
-    const db = el('cdDecisionBadge');
-    db.textContent = data.contact.decision;
-    db.className = `status-badge st-${data.contact.decision}`;
-    const wb = el('cdWaveBadge');
-    wb.textContent = data.contact.wave ? `Wave ${data.contact.wave}` : 'No wave';
-    wb.className = `wave-badge ${data.contact.wave ? 'wave-' + data.contact.wave : ''}`;
+    renderContactHeaderAndLinks(data.contact);
+    if (advanceAfter) {
+      const prevIdx = state.contacts.findIndex(c => c.id === data.contact.id);
+      applyContactFilters(null);
+      if (state.contacts.length) {
+        const nextIdx = Math.min(state.contacts.length - 1, Math.max(0, prevIdx + (state.contacts.some(c => c.id === data.contact.id) ? 1 : 0)));
+        selectContact(state.contacts[nextIdx].id);
+      }
+    } else {
+      const idx = state.contacts.findIndex(c => c.id === data.contact.id);
+      if (idx >= 0) state.contacts[idx] = data.contact;
+      renderContactQueue();
+    }
     showBanner(`Saved ${data.contact.name} (${data.contact.decision}).`, 'ok');
-    if (advanceAfter) moveContactCursor(1);
     return data.contact;
   } catch (err) {
     showBanner(`Save failed: ${err.message}`, 'err');
@@ -2910,23 +3143,69 @@ document.querySelectorAll('.mode-btn').forEach(btn => {
 
 el('backupNowBtn').onclick = runBackupNow;
 
-// Contacts triage controls
+// Contacts triage controls (instant client-side filtering & live search)
 el('decisionFilter').onchange = e => {
   state.filters.decision = e.target.value;
-  loadContacts();
+  applyContactFilters();
 };
 el('circleFilter').onchange = e => {
   state.filters.circle = e.target.value;
-  loadContacts();
+  applyContactFilters();
 };
 el('emailFilter').onchange = e => {
   state.filters.has_email = e.target.value;
-  loadContacts();
+  applyContactFilters();
 };
 el('contactSearchInput').addEventListener('input', e => {
-  state.filters.q = e.target.value.trim();
-  clearTimeout(state.searchTimer);
-  state.searchTimer = setTimeout(() => loadContacts(), 180);
+  state.filters.q = e.target.value;
+  applyContactFilters();
+});
+el('contactSearchInput').addEventListener('keydown', e => {
+  if (e.key === 'Escape' && e.target.value) {
+    e.target.value = '';
+    state.filters.q = '';
+    applyContactFilters();
+  }
+});
+el('clearSearchBtn').onclick = () => {
+  el('contactSearchInput').value = '';
+  state.filters.q = '';
+  applyContactFilters();
+  el('contactSearchInput').focus();
+};
+el('resetFiltersBtn').onclick = () => {
+  state.filters = { wave: '', decision: '', circle: '', has_email: '', q: '' };
+  el('decisionFilter').value = '';
+  el('circleFilter').value = '';
+  el('emailFilter').value = '';
+  el('contactSearchInput').value = '';
+  renderSummaryControls();
+  applyContactFilters();
+};
+
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    if (state.mode === 'contacts' && state.selectedContactId) {
+      saveCurrentContact(null, false);
+    } else if (state.mode === 'compose') {
+      saveDraft();
+    }
+    return;
+  }
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (e.key === '/' && !inInput && state.mode === 'contacts') {
+    e.preventDefault();
+    el('contactSearchInput').focus();
+    el('contactSearchInput').select();
+  } else if (e.altKey && e.key === 'ArrowDown' && state.mode === 'contacts') {
+    e.preventDefault();
+    moveContactCursor(1);
+  } else if (e.altKey && e.key === 'ArrowUp' && state.mode === 'contacts') {
+    e.preventDefault();
+    moveContactCursor(-1);
+  }
 });
 
 el('prevContactBtn').onclick = () => moveContactCursor(-1);
@@ -2938,26 +3217,29 @@ el('skipContactBtn').onclick = () => saveCurrentContact('Skip', true);
 el('composeForContactBtn').onclick = composeForCurrentContact;
 
 el('copyIdeaBtn').onclick = () => {
-  if (!state.selectedContact) return;
-  const cleaned = stripIdeaPrefix(state.selectedContact.note_idea);
+  const cleaned = stripIdeaPrefix(el('cNoteIdeaInput').value);
   el('cApprovedDetailInput').value = cleaned;
-  state.contactDirty = true;
+  setContactDirty(true);
   el('cApprovedDetailInput').focus();
 };
 el('copyCommentBtn').onclick = () => {
-  if (!state.selectedContact) return;
-  el('cApprovedDetailInput').value = (state.selectedContact.note_idea_comment || '').trim();
-  state.contactDirty = true;
+  el('cApprovedDetailInput').value = (el('cNoteCommentInput').value || '').trim();
+  setContactDirty(true);
   el('cApprovedDetailInput').focus();
 };
 
 for (const id of [
-  'cEmailInput', 'cSalutationInput', 'cVerifiedCheck', 'cWaveSelect',
-  'cDecisionSelect', 'cBirthdayInput', 'cFollowupDateInput',
-  'cApprovedDetailInput', 'cPrivateNotesInput', 'cFollowupPlanInput'
+  'cNameInput', 'cEmailInput', 'cSalutationInput', 'cVerifiedCheck',
+  'cPositionInput', 'cAffiliationInput', 'cCircleInput', 'cGeographyInput',
+  'cWaveSelect', 'cDecisionSelect', 'cBirthdayInput', 'cFollowupDateInput',
+  'cHistoryInput', 'cNoteIdeaInput', 'cNoteCommentInput',
+  'cApprovedDetailInput', 'cPrivateNotesInput', 'cFollowupPlanInput',
+  'cAddressSourceInput', 'cAddressSourceUrlInput', 'cEvidenceInput', 'cEvidenceUrlInput',
+  'cGmailUrlInput', 'cLinkedinUrlInput', 'cPrivateNotesUrlInput',
+  'cConnectedDateInput', 'cLatestSampleInput', 'cSentOnInput'
 ]) {
-  el(id).addEventListener('input', () => { state.contactDirty = true; });
-  el(id).addEventListener('change', () => { state.contactDirty = true; });
+  el(id).addEventListener('input', () => setContactDirty(true));
+  el(id).addEventListener('change', () => setContactDirty(true));
 }
 
 el('newContactBtn').onclick = () => {

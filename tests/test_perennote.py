@@ -529,10 +529,26 @@ class TestPlaywrightUI(unittest.TestCase):
                     "wave": "A",
                     "circle": "Mentors",
                     "email": "elena@example.com",
+                    "affiliation": "Harbor Lab",
+                    "position": "Lead Scientist",
                     "history": "Worked together on coastal mapping.",
                     "note_idea": "Personal · Mention the autumn seminar.",
                     "note_idea_comment": "Alternate: ask how the new fellowship is going.",
+                    "address_source": "Gmail",
+                    "evidence": "3 threads",
                     "gmail_url": "https://mail.google.com/mail/u/0/#all/xyz",
+                },
+            )
+            db_mod.create_contact(
+                paths.db_path,
+                {
+                    "id": "PN3002",
+                    "name": "Marcus Vance",
+                    "wave": "B",
+                    "circle": "Peers",
+                    "email": "marcus@example.com",
+                    "affiliation": "Beacon Energy",
+                    "position": "CTO",
                 },
             )
             httpd = cli_mod.create_dev_server("127.0.0.1", 0, paths)
@@ -552,21 +568,52 @@ class TestPlaywrightUI(unittest.TestCase):
                     page.wait_for_selector("#cdName")
                     self.assertEqual(page.locator("#cdName").inner_text(), "Elena Morris")
 
-                    # Copy suggested idea into Approved Detail and save
+                    # Instant live search filters immediately on client side
+                    page.fill("#contactSearchInput", "Beacon")
+                    self.assertEqual(page.locator(".queue-item").count(), 1)
+                    self.assertEqual(page.locator("#cdName").inner_text(), "Marcus Vance")
+                    page.click("#clearSearchBtn")
+                    self.assertEqual(page.locator(".queue-item").count(), 2)
+                    page.click('.queue-item[data-cid="PN3001"]')
+                    page.wait_for_function("document.getElementById('cNameInput').value === 'Elena Morris'")
+
+                    # Edit previously read-only fields: name, position, affiliation, history, note_idea, source, evidence
+                    page.fill("#cNameInput", "Elena M. Morris")
+                    page.fill("#cPositionInput", "Principal Investigator")
+                    page.fill("#cAffiliationInput", "Oceanic Institute")
+                    page.fill("#cHistoryInput", "Collaborated on 2024 coastal mapping grant.")
+                    page.fill("#cNoteIdeaInput", "Personal · Mention the winter symposium.")
+                    page.locator("#contactMetaDetails summary").click()
+                    page.fill("#cAddressSourceInput", "Direct email")
+                    page.fill("#cEvidenceInput", "5 threads")
+
+                    # Copy updated suggested idea into Approved Detail and save
                     page.click("#copyIdeaBtn")
                     self.assertEqual(
                         page.locator("#cApprovedDetailInput").input_value(),
-                        "Mention the autumn seminar.",
+                        "Mention the winter symposium.",
                     )
                     page.click("#saveContactBtn")
                     page.wait_for_selector("#banner.show.ok")
+                    self.assertEqual(page.locator("#cdName").inner_text(), "Elena M. Morris")
+                    self.assertIn("Principal Investigator", page.locator("#cdMeta").inner_text())
+                    self.assertIn("Oceanic Institute", page.locator("#cdMeta").inner_text())
+
+                    # Verify DB persisted all edited fields
+                    saved = db_mod.get_contact(paths.db_path, "PN3001")
+                    self.assertEqual(saved["name"], "Elena M. Morris")
+                    self.assertEqual(saved["position"], "Principal Investigator")
+                    self.assertEqual(saved["affiliation"], "Oceanic Institute")
+                    self.assertEqual(saved["history"], "Collaborated on 2024 coastal mapping grant.")
+                    self.assertEqual(saved["address_source"], "Direct email")
+                    self.assertEqual(saved["evidence"], "5 threads")
 
                     # Click Compose Card -> switches to Compose view with prefilled fields
                     page.click("#composeForContactBtn")
                     page.wait_for_selector("#composeView.active")
                     self.assertIn("elena@example.com", page.locator("#toInput").input_value())
                     self.assertEqual(page.locator("#salutationInput").input_value(), "Dear Elena,")
-                    self.assertIn("Mention the autumn seminar.", page.locator("#bodyInput").input_value())
+                    self.assertIn("Mention the winter symposium.", page.locator("#bodyInput").input_value())
 
                     # Schedule & cancel from UI
                     page.click("#scheduleBtn")
