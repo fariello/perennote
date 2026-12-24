@@ -216,10 +216,13 @@ class LocalMediaStoreAdapter(MediaStoreAdapter):
             flags |= os.O_NOFOLLOW
 
         fd = os.open(str(tmp_path), flags, mode)
+        fd_owned = True
         try:
             if os.name == "posix":
                 os.fchmod(fd, mode)
-            with os.fdopen(fd, "wb") as fh:
+            fh = os.fdopen(fd, "wb")
+            fd_owned = False
+            with fh:
                 fh.write(raw)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -231,6 +234,11 @@ class LocalMediaStoreAdapter(MediaStoreAdapter):
             if os.name == "posix":
                 os.chmod(target, mode)
         except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -254,17 +262,21 @@ class LocalMediaStoreAdapter(MediaStoreAdapter):
             if getattr(exc, "errno", None) == getattr(os, "ELOOP", 40):
                 raise InvalidBlobPathError(f"Symlink blob rejected: {valid_key!r}") from exc
             raise
+        fd_owned = True
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise InvalidBlobPathError(f"Blob target is not a regular file: {valid_key!r}")
-            with os.fdopen(fd, "rb") as fh:
+            fh = os.fdopen(fd, "rb")
+            fd_owned = False
+            with fh:
                 return fh.read()
         except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             raise
 
     def delete_blob(self, workspace_id: str, blob_key: str) -> bool:
@@ -294,6 +306,16 @@ class LocalMediaStoreAdapter(MediaStoreAdapter):
         if stat.S_ISLNK(st.st_mode):
             raise InvalidBlobPathError(f"Symlink blob rejected: {valid_key!r}")
         return stat.S_ISREG(st.st_mode)
+
+
+def _is_same_or_descendant_tx(candidate_tx: Any, ancestor_tx: Any) -> bool:
+    """Return True if ``candidate_tx`` is ``ancestor_tx`` or nested inside it."""
+    curr = candidate_tx
+    while curr is not None:
+        if curr is ancestor_tx:
+            return True
+        curr = getattr(curr, "parent", None)
+    return False
 
 
 def _queue_blob_delete(session: Session, workspace_id: str | None, blob_key: str | None) -> None:
@@ -348,14 +370,17 @@ def attach_blob_cleanup_hooks(
             sel = select(SentMessage.workspace_id, SentMessage.eml_blob_key)
         if whereclause is not None:
             sel = sel.where(whereclause)
-        if isinstance(session, WorkspaceScopedSession):
-            if table_name == MediaAsset.__tablename__:
-                sel = sel.where(MediaAsset.workspace_id == session.workspace_id)
-            else:
-                sel = sel.where(SentMessage.workspace_id == session.workspace_id)
 
+        params = orm_execute_state.parameters
         with session.no_autoflush:
-            rows = session.execute(sel).all()
+            if isinstance(params, (list, tuple)):
+                rows: list[Any] = []
+                for param_set in params:
+                    rows.extend(session.execute(sel, param_set).all())
+            elif params:
+                rows = list(session.execute(sel, params).all())
+            else:
+                rows = list(session.execute(sel).all())
         for wid, key in rows:
             _queue_blob_delete(session, wid, key)
         return None
@@ -367,7 +392,9 @@ def attach_blob_cleanup_hooks(
         if previous_transaction is None or getattr(previous_transaction, "parent", None) is None:
             queue.clear()
             return
-        remaining = [entry for entry in queue if entry[0] is not previous_transaction]
+        remaining = [
+            entry for entry in queue if not _is_same_or_descendant_tx(entry[0], previous_transaction)
+        ]
         queue[:] = remaining
 
     def _on_after_rollback(session: Session) -> None:
@@ -376,6 +403,9 @@ def attach_blob_cleanup_hooks(
             queue.clear()
 
     def _on_after_commit(session: Session) -> None:
+        if session.in_nested_transaction():
+            # Savepoint commit is not durable until the outermost transaction commits.
+            return
         queue: list[tuple[Any, str, str]] = session.info.pop(_QUEUE_INFO_KEY, [])
         if not queue:
             return

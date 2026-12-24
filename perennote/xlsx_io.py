@@ -376,6 +376,11 @@ def import_workspace_workbook(
                 def get_lnk(col_idx: int | None) -> str:
                     return _cell_link(ws.cell(r, col_idx)) if col_idx else ""
 
+                def get_text(col_idx: int | None) -> str:
+                    raw = get_val(col_idx)
+                    lnk = get_lnk(col_idx)
+                    return "" if (lnk and raw == lnk) else raw
+
                 pid = get_val(c_id) or f"{session.workspace_id}-ROW{r:04d}"
                 existing = session.scalars(select(Person).where(Person.id == pid)).first()
                 if existing is not None and not overwrite_existing:
@@ -396,12 +401,9 @@ def import_workspace_workbook(
                     if raw_li_val.startswith(("http://", "https://")):
                         linkedin_url = raw_li_val
 
-                raw_addr_src = get_val(c_addr_src)
-                addr_src_text = "" if (addr_src_url and raw_addr_src == addr_src_url) else raw_addr_src
-                raw_priv = get_val(c_private)
-                priv_text = "" if (priv_url and raw_priv == priv_url) else raw_priv
-                raw_evid = get_val(c_evid)
-                evid_text = "" if (evid_url and raw_evid == evid_url) else raw_evid
+                addr_src_text = get_text(c_addr_src)
+                priv_text = get_text(c_private)
+                evid_text = get_text(c_evid)
 
                 extra_links: dict[str, str] = {}
                 extra_comments: dict[str, str] = {}
@@ -417,7 +419,7 @@ def import_workspace_workbook(
                         stats["comments_preserved"] += 1
                         extra_comments[inv_header.get(c_idx, f"col_{c_idx}")] = cmt
 
-                salutation = get_val(c_sal)
+                salutation = get_text(c_sal)
                 if not salutation and people_sheet_name == "Contacts":
                     salutation = name.split()[0]
 
@@ -433,20 +435,20 @@ def import_workspace_workbook(
                     person = existing
                     person.name = name
                     person.salutation_name = salutation
-                    person.circle = get_val(c_circle)
-                    person.history = get_val(c_history)
+                    person.circle = get_text(c_circle)
+                    person.history = get_text(c_history)
                     person.private_notes = priv_text
                     person.private_notes_url = priv_url
-                    person.followup_plan = get_val(c_followup)
-                    person.geography = get_val(c_geo)
-                    person.affiliation = get_val(c_affil)
-                    person.position = get_val(c_pos)
+                    person.followup_plan = get_text(c_followup)
+                    person.geography = get_text(c_geo)
+                    person.affiliation = get_text(c_affil)
+                    person.position = get_text(c_pos)
                     person.address_source = addr_src_text
                     person.address_source_url = addr_src_url
                     person.evidence = evid_text
                     person.evidence_url = evid_url
-                    person.connected_date = get_val(c_conn)
-                    person.latest_sample = get_val(c_latest)
+                    person.connected_date = get_text(c_conn)
+                    person.latest_sample = get_text(c_latest)
                     person.keep_in_touch_days = keep_in_touch_days
                     person.last_contacted_at = last_contacted
                     person.extra_links_json = json.dumps(extra_links, sort_keys=True, ensure_ascii=False)
@@ -465,20 +467,20 @@ def import_workspace_workbook(
                         workspace_id=session.workspace_id,
                         name=name,
                         salutation_name=salutation,
-                        circle=get_val(c_circle),
-                        history=get_val(c_history),
+                        circle=get_text(c_circle),
+                        history=get_text(c_history),
                         private_notes=priv_text,
                         private_notes_url=priv_url,
-                        followup_plan=get_val(c_followup),
-                        geography=get_val(c_geo),
-                        affiliation=get_val(c_affil),
-                        position=get_val(c_pos),
+                        followup_plan=get_text(c_followup),
+                        geography=get_text(c_geo),
+                        affiliation=get_text(c_affil),
+                        position=get_text(c_pos),
                         address_source=addr_src_text,
                         address_source_url=addr_src_url,
                         evidence=evid_text,
                         evidence_url=evid_url,
-                        connected_date=get_val(c_conn),
-                        latest_sample=get_val(c_latest),
+                        connected_date=get_text(c_conn),
+                        latest_sample=get_text(c_latest),
                         keep_in_touch_days=keep_in_touch_days,
                         last_contacted_at=last_contacted,
                         extra_links_json=json.dumps(extra_links, sort_keys=True, ensure_ascii=False),
@@ -680,6 +682,11 @@ def import_workspace_workbook(
                 def dval(col_idx: int | None) -> str:
                     return _cell_str(ws_dir.cell(r, col_idx).value) if col_idx else ""
 
+                def dtext(col_idx: int | None) -> str:
+                    raw = dval(col_idx)
+                    lnk = _cell_link(ws_dir.cell(r, col_idx)) if col_idx else ""
+                    return "" if (lnk and raw == lnk) else raw
+
                 did = dval(c_id) or f"{session.workspace_id}-DIR{r:05d}"
                 existing_dir = session.scalars(
                     select(DirectoryEntry).where(DirectoryEntry.id == did)
@@ -713,14 +720,14 @@ def import_workspace_workbook(
 
                 if existing_dir is not None:
                     existing_dir.name = name
-                    existing_dir.status_at_import = dval(c_status)
-                    existing_dir.organization = dval(c_org)
-                    existing_dir.role_at_export = dval(c_role)
-                    existing_dir.connected_date = dval(c_conn)
-                    existing_dir.messages_out_in = dval(c_msgs)
-                    existing_dir.endorsements = dval(c_end)
+                    existing_dir.status_at_import = dtext(c_status)
+                    existing_dir.organization = dtext(c_org)
+                    existing_dir.role_at_export = dtext(c_role)
+                    existing_dir.connected_date = dtext(c_conn)
+                    existing_dir.messages_out_in = dtext(c_msgs)
+                    existing_dir.endorsements = dtext(c_end)
                     existing_dir.linkedin_url = linkedin_url
-                    existing_dir.export_email = dval(c_email)
+                    existing_dir.export_email = dtext(c_email)
                     existing_dir.promoted_person_id = promoted_pid
                     existing_dir.extra_links_json = json.dumps(
                         extra_links, sort_keys=True, ensure_ascii=False
@@ -736,14 +743,14 @@ def import_workspace_workbook(
                             id=did,
                             workspace_id=session.workspace_id,
                             name=name,
-                            status_at_import=dval(c_status),
-                            organization=dval(c_org),
-                            role_at_export=dval(c_role),
-                            connected_date=dval(c_conn),
-                            messages_out_in=dval(c_msgs),
-                            endorsements=dval(c_end),
+                            status_at_import=dtext(c_status),
+                            organization=dtext(c_org),
+                            role_at_export=dtext(c_role),
+                            connected_date=dtext(c_conn),
+                            messages_out_in=dtext(c_msgs),
+                            endorsements=dtext(c_end),
                             linkedin_url=linkedin_url,
-                            export_email=dval(c_email),
+                            export_email=dtext(c_email),
                             promoted_person_id=promoted_pid,
                             extra_links_json=json.dumps(
                                 extra_links, sort_keys=True, ensure_ascii=False
@@ -1170,6 +1177,11 @@ def _import_prototype_workbook(
                 def get_lnk(col_idx: int | None) -> str:
                     return _cell_link(ws.cell(r, col_idx)) if col_idx else ""
 
+                def get_text(col_idx: int | None) -> str:
+                    raw = get_val(col_idx)
+                    lnk = get_lnk(col_idx)
+                    return "" if (lnk and raw == lnk) else raw
+
                 def get_cmt(col_idx: int | None) -> str:
                     return _cell_comment(ws.cell(r, col_idx)) if col_idx else ""
 
@@ -1306,7 +1318,7 @@ def _import_prototype_workbook(
                 def dval(col_idx: int | None) -> str:
                     return _cell_str(ws.cell(r, col_idx).value) if col_idx else ""
 
-                did = dval(c_id) or f"{session.workspace_id}-DIR{r:05d}"
+                did = dval(c_id) or f"DIR{r:05d}"
                 linkedin_url = _cell_link(ws.cell(r, c_prof)) if c_prof else ""
                 conn.execute(
                     """

@@ -123,7 +123,7 @@ def dump_pruned_sql(db_path: Path, sql_out_path: Path) -> Path:
     )
 
     try:
-        src_uri = f"file:{resolved_db}?mode=ro"
+        src_uri = f"{resolved_db.as_uri()}?mode=ro"
         src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)
         dst_conn = sqlite3.connect(str(ephemeral_db), timeout=10.0)
         try:

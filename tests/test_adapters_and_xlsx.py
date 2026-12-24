@@ -40,7 +40,7 @@ import openpyxl
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
 from openpyxl.comments import Comment
-from sqlalchemy import delete, select
+from sqlalchemy import bindparam, delete, select
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 if str(REPO_DIR) not in sys.path:
@@ -420,6 +420,28 @@ class TestLocalMediaStoreAdapter(unittest.TestCase):
                         s.commit()
                         self.assertTrue(store.exists("ws-alpha", "photos/asset-2.png"))
 
+                        # 2b. Two-level nested savepoint: inner commits, outer rolls back -> blob survives
+                        ma2 = s.scalars(select(MediaAsset).where(MediaAsset.id == "ma-2")).one()
+                        try:
+                            with s.begin_nested():
+                                with s.begin_nested():
+                                    s.delete(ma2)
+                                    s.flush()
+                                raise RuntimeError("abort outer savepoint")
+                        except RuntimeError:
+                            pass
+                        s.commit()
+                        self.assertTrue(store.exists("ws-alpha", "photos/asset-2.png"))
+
+                        # 2c. Savepoint commits, then outer transaction rolls back -> blob survives
+                        ma2 = s.scalars(select(MediaAsset).where(MediaAsset.id == "ma-2")).one()
+                        with s.begin_nested():
+                            s.delete(ma2)
+                            s.flush()
+                        self.assertTrue(store.exists("ws-alpha", "photos/asset-2.png"))
+                        s.rollback()
+                        self.assertTrue(store.exists("ws-alpha", "photos/asset-2.png"))
+
                         # 3. Committed delete removes backing blobs (and tolerates missing blobs idempotently)
                         ma1 = s.scalars(select(MediaAsset).where(MediaAsset.id == "ma-1")).one()
                         ma_missing = s.scalars(
@@ -433,13 +455,16 @@ class TestLocalMediaStoreAdapter(unittest.TestCase):
                         self.assertFalse(store.exists("ws-alpha", "photos/asset-1.png"))
                         self.assertFalse(store.exists("ws-alpha", "sent/msg-1.eml"))
 
-                        # 4. Bulk ORM delete respects rollback vs commit
+                        # 4. Bulk ORM delete respects rollback vs commit (including parameterized bindparam)
                         s.execute(delete(MediaAsset).where(MediaAsset.id == "ma-bulk"))
                         self.assertTrue(store.exists("ws-alpha", "photos/bulk-del.png"))
                         s.rollback()
                         self.assertTrue(store.exists("ws-alpha", "photos/bulk-del.png"))
 
-                        s.execute(delete(MediaAsset).where(MediaAsset.id == "ma-bulk"))
+                        s.execute(
+                            delete(MediaAsset).where(MediaAsset.id == bindparam("target_id")),
+                            {"target_id": "ma-bulk"},
+                        )
                         s.commit()
                         self.assertFalse(store.exists("ws-alpha", "photos/bulk-del.png"))
                     finally:
@@ -642,6 +667,48 @@ class TestSMTPMailTransportAdapter(unittest.TestCase):
                         pinned_adapter.send_message(sa, msg, credential_id="cred-valid")
                 smtp_cls.assert_called_once_with("198.51.100.25", 587, timeout=30.0)
                 self.assertEqual(fake_server.starttls_server_hostname, "smtp.example.org")
+
+                # Reject boolean SMTP port values in credentials
+                with db_session.open_workspace_session(engine, "ws-alpha") as sa:
+                    _add_encrypted_smtp_cred(
+                        sa,
+                        cred_id="cred-bool-port",
+                        key_ring=ring,
+                        payload={
+                            "host": "smtp.example.org",
+                            "port": True,
+                            "username": "alex@example.org",
+                            "password": "secret-password",
+                            "tls_mode": "starttls",
+                        },
+                    )
+                    with self.assertRaises(mail_transport.MailConfigurationError):
+                        adapter.load_smtp_credentials(sa, credential_id="cred-bool-port")
+
+                    _add_encrypted_smtp_cred(
+                        sa,
+                        cred_id="cred-valid-smtps",
+                        key_ring=ring,
+                        payload={
+                            "host": "smtps.example.org",
+                            "port": 465,
+                            "username": "alex@example.org",
+                            "password": "secret-password",
+                            "tls_mode": "smtps",
+                        },
+                    )
+
+                # Implicit SMTPS with pinned IP uses _PinnedSMTPSSL with connect_host and server_hostname
+                fake_ssl_server = _FakeSMTPServer(is_ssl=True)
+                with mock.patch.object(
+                    mail_transport, "_PinnedSMTPSSL", return_value=fake_ssl_server
+                ) as pinned_ssl_cls:
+                    with db_session.open_workspace_session(engine, "ws-alpha") as sa:
+                        pinned_adapter.send_message(sa, msg, credential_id="cred-valid-smtps")
+                self.assertEqual(pinned_ssl_cls.call_count, 1)
+                self.assertEqual(pinned_ssl_cls.call_args.kwargs["connect_host"], "198.51.100.25")
+                self.assertEqual(pinned_ssl_cls.call_args.kwargs["server_hostname"], "smtps.example.org")
+                self.assertEqual(pinned_ssl_cls.call_args.kwargs["port"], 465)
             finally:
                 engine.dispose()
 
@@ -1033,8 +1100,10 @@ class TestWorkspaceXlsxRoundTrip(unittest.TestCase):
                         name="Morgan Lee",
                         salutation_name="Morgan",
                         circle="Colleagues",
+                        geography="",
                         private_notes="",
                         private_notes_url="https://notes.example.org/morgan-only-link",
+                        extra_links_json=json.dumps({"geography": "https://maps.example.org/morgan"}),
                         sort_order=2,
                         is_placeholder=True,
                     )
@@ -1322,6 +1391,11 @@ class TestWorkspaceXlsxRoundTrip(unittest.TestCase):
                         )
 
                         p2_dst = s_dst.scalars(select(Person).where(Person.id == "P-002")).one()
+                        self.assertEqual(p2_dst.geography, "")
+                        self.assertEqual(
+                            json.loads(p2_dst.extra_links_json),
+                            {"geography": "https://maps.example.org/morgan"},
+                        )
                         self.assertEqual(p2_dst.private_notes, "")
                         self.assertEqual(p2_dst.private_notes_url, "https://notes.example.org/morgan-only-link")
                         self.assertTrue(p2_dst.is_placeholder)
@@ -1454,6 +1528,35 @@ class TestWorkspaceXlsxRoundTrip(unittest.TestCase):
                     self.assertEqual(d.export_email, "devon@example.com")
             finally:
                 engine.dispose()
+
+    def test_prototype_directory_import_without_id_column(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Contacts"
+            ws.append(["Contact", "Email"])
+            ws.append(["Alex Rivera", "alex@example.org"])
+            ws_dir = wb.create_sheet("Directory")
+            ws_dir.append(["Contact", "Organization", "Profile"])
+            ws_dir.append(["Devon Ortiz", "Northwind Co", "LinkedIn"])
+            ws_dir.cell(2, 3).hyperlink = "https://www.linkedin.com/in/devonortiz"
+
+            proto_xlsx = root / "proto_no_dir_id.xlsx"
+            wb.save(str(proto_xlsx))
+            wb.close()
+
+            proto_db_path = root / "proto.db"
+            stats = xlsx_io.import_workbook(proto_xlsx, proto_db_path)
+            self.assertEqual(stats["contacts_imported"], 1)
+            self.assertEqual(stats["directory_imported"], 1)
+            with proto_db.connect(proto_db_path) as conn:
+                row = conn.execute("SELECT id, name, linkedin_url FROM directory").fetchone()
+            self.assertIsNotNone(row)
+            assert row is not None
+            self.assertEqual(row["id"], "DIR00002")
+            self.assertEqual(row["name"], "Devon Ortiz")
+            self.assertEqual(row["linkedin_url"], "https://www.linkedin.com/in/devonortiz")
 
     def test_cross_ipd_migrated_prototype_to_xlsx_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1838,6 +1941,19 @@ class TestSoloBackupPruningAndSecurity(unittest.TestCase):
             self.assertIn("snapshots/db-dump.sql", tracked)
             self.assertNotIn("media/pic.png", tracked)
             self.assertNotIn("secret.key", tracked)
+
+    def test_dump_pruned_sql_preserves_rows_when_path_contains_uri_special_chars(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dir?q=1#hash_") as td:
+            root = Path(td)
+            db_path = root / "perennote.db"
+            proto_db.init_db(db_path)
+            proto_db.create_contact(db_path, {"id": "PN8888", "name": "Casey Lin", "wave": "A"})
+
+            sql_out = root / "snapshots" / "db-dump.sql"
+            backup_mod.dump_pruned_sql(db_path, sql_out)
+            dump_text = sql_out.read_text(encoding="utf-8")
+            self.assertIn("PN8888", dump_text)
+            self.assertIn("Casey Lin", dump_text)
 
 
 if __name__ == "__main__":

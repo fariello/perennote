@@ -101,6 +101,13 @@ class SMTPCredentials:
         )
 
 
+def _as_utc(dt: datetime) -> datetime:
+    """Normalize a datetime to timezone-aware UTC, treating naive values as UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _normalize_tls_mode(raw: Any) -> str:
     mode = str(raw if raw is not None else "starttls").strip().lower()
     if mode in _TLS_STARTTLS_MODES:
@@ -192,7 +199,14 @@ class _PinnedSMTPSSL(smtplib.SMTP_SSL):
 
     def _get_socket(self, host: str, port: int, timeout: float) -> ssl.SSLSocket:
         raw_sock = socket.create_connection((self._connect_host, port), timeout, self.source_address)
-        return self.context.wrap_socket(raw_sock, server_hostname=self._server_hostname)
+        try:
+            return self.context.wrap_socket(raw_sock, server_hostname=self._server_hostname)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
 
 
 def _prepare_outbound_message(
@@ -265,7 +279,7 @@ def _prepare_outbound_message(
         del prepared["Bcc"]
 
     if refresh_date is not None:
-        ref_utc = refresh_date.astimezone(timezone.utc)
+        ref_utc = _as_utc(refresh_date)
         while "Date" in prepared:
             del prepared["Date"]
         prepared["Date"] = formatdate(timeval=ref_utc.timestamp(), localtime=True)
@@ -274,7 +288,7 @@ def _prepare_outbound_message(
 
 
 def _build_archive_blob_key(*, slug: str, to_addr: str, is_test: bool, now: datetime) -> str:
-    ts = now.astimezone(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    ts = _as_utc(now).strftime("%Y%m%d-%H%M%S")
     mode = "test" if is_test else "live"
     raw_label = slug.strip().lower() if slug.strip() else parseaddr(to_addr)[1].split("@", 1)[0].lower()
     label = re.sub(r"[^a-z0-9]+", "-", raw_label).strip("-")[:40] or "greeting"
@@ -414,6 +428,8 @@ class SMTPMailTransportAdapter(MailTransportAdapter):
         tls_mode = _normalize_tls_mode(payload.get("tls_mode", "starttls"))
         default_port = 465 if tls_mode == "smtps" else 587
         raw_port = payload.get("port", default_port)
+        if isinstance(raw_port, bool):
+            raise MailConfigurationError(f"Invalid SMTP port in credential {cred_row.id}.")
         try:
             port = int(raw_port)
         except (TypeError, ValueError) as exc:
@@ -533,7 +549,7 @@ class SMTPMailTransportAdapter(MailTransportAdapter):
         now: datetime | None = None,
         commit: bool = True,
     ) -> SentMessage:
-        ref_now = (now or utc_now()).astimezone(timezone.utc)
+        ref_now = _as_utc(now or utc_now())
         prepared_msg, envelope_from, envelope_recipients, normalized_bcc = _prepare_outbound_message(
             msg,
             bcc_addrs=bcc_addrs,
@@ -612,7 +628,7 @@ class SMTPMailTransportAdapter(MailTransportAdapter):
         now: datetime | None = None,
         commit: bool = True,
     ) -> list[ScheduledJob]:
-        ref_now = (now or utc_now()).astimezone(timezone.utc)
+        ref_now = _as_utc(now or utc_now())
         stmt = (
             select(ScheduledJob)
             .where(ScheduledJob.status == "sending")
@@ -621,11 +637,7 @@ class SMTPMailTransportAdapter(MailTransportAdapter):
         sending_jobs = list(session.scalars(stmt).all())
         recovered: list[ScheduledJob] = []
         for job in sending_jobs:
-            started_dt = job.sending_started_at or job.send_at
-            if started_dt.tzinfo is None:
-                started_dt = started_dt.replace(tzinfo=timezone.utc)
-            else:
-                started_dt = started_dt.astimezone(timezone.utc)
+            started_dt = _as_utc(job.sending_started_at or job.send_at)
             if ref_now - started_dt >= self.stale_sending_timeout:
                 job.status = "stale_review_required"
                 job.error = STALE_REVIEW_GUIDANCE
@@ -645,7 +657,7 @@ class SMTPMailTransportAdapter(MailTransportAdapter):
         dry_run: bool = False,
         credential_id: str | None = None,
     ) -> list[ScheduledJob]:
-        ref_now = (now or utc_now()).astimezone(timezone.utc)
+        ref_now = _as_utc(now or utc_now())
         results: list[ScheduledJob] = []
 
         if not dry_run:
