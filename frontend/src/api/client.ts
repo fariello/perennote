@@ -8,10 +8,16 @@ import type {
   DirectoryEntry,
   DirectoryEntryCreate,
   DirectoryPromotePayload,
+  GenerationJob,
+  GenerationJobCreatePayload,
+  GenerationVariant,
   Household,
   HouseholdPayload,
   Interaction,
   InteractionCreatePayload,
+  LLMBackend,
+  LLMBackendPayload,
+  LLMCapabilities,
   MediaAsset,
   MediaAssetKind,
   OccasionDate,
@@ -810,6 +816,178 @@ class PerennoteApiClient {
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
     return filename;
+  }
+
+  // LLM Backends, Writing Style Profiles, and Async Generation Jobs
+  async listLlmBackends(): Promise<{
+    backends: LLMBackend[];
+    capabilities: LLMCapabilities;
+  }> {
+    return this.request("api/llm-backends");
+  }
+
+  async createLlmBackend(payload: LLMBackendPayload): Promise<{
+    backend: LLMBackend;
+    capabilities: LLMCapabilities;
+  }> {
+    return this.request("api/llm-backends", {
+      method: "POST",
+      body: payload,
+    });
+  }
+
+  async updateLlmBackend(
+    backendId: string,
+    payload: LLMBackendPayload,
+  ): Promise<{
+    backend: LLMBackend;
+    capabilities: LLMCapabilities;
+  }> {
+    return this.request(`api/llm-backends/${encodeURIComponent(backendId)}`, {
+      method: "PATCH",
+      body: payload,
+    });
+  }
+
+  async deleteLlmBackend(backendId: string): Promise<{
+    deleted: boolean;
+    id: string;
+    capabilities: LLMCapabilities;
+  }> {
+    return this.request(`api/llm-backends/${encodeURIComponent(backendId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async updateWritingStyle(writingStyleMd: string): Promise<{
+    ok: boolean;
+    writing_style_md: string;
+  }> {
+    return this.request("api/writing-style", {
+      method: "PUT",
+      body: { writing_style_md: writingStyleMd },
+    });
+  }
+
+  async updateSignerGroupStyleNotes(
+    groupId: string,
+    styleNotesMd: string,
+  ): Promise<{
+    ok: boolean;
+    signer_group_id: string;
+    style_notes_md: string;
+  }> {
+    return this.request(
+      `api/signer-groups/${encodeURIComponent(groupId)}/style-notes`,
+      {
+        method: "PUT",
+        body: { style_notes_md: styleNotesMd },
+      },
+    );
+  }
+
+  async importWritingStyleMarkdown(
+    file: File,
+    signerGroupId?: string | null,
+  ): Promise<{
+    ok: boolean;
+    target: string;
+    signer_group_id: string | null;
+    writing_style_md?: string;
+    style_notes_md?: string;
+    byte_size: number;
+  }> {
+    const form = new FormData();
+    form.append("file", file);
+    if (signerGroupId) {
+      form.append("signer_group_id", signerGroupId);
+    }
+    return this.request("api/writing-style/import", {
+      method: "POST",
+      body: form,
+    });
+  }
+
+  async downloadWritingStyleMarkdown(
+    signerGroupId?: string | null,
+  ): Promise<string> {
+    const url = resolveApiUrl("api/writing-style/export", {
+      signer_group_id: signerGroupId || undefined,
+    });
+    const response = await fetch(url, {
+      method: "GET",
+      credentials: "same-origin",
+    });
+    if (!response.ok) {
+      const detail = await extractErrorDetail(response);
+      throw new ApiError(response.status, detail);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("content-disposition") || "";
+    const match = /filename="?([^"]+)"?/i.exec(disposition);
+    const filename = match
+      ? match[1]
+      : signerGroupId
+        ? "signer-group-style.md"
+        : "writing-style.md";
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    return filename;
+  }
+
+  async createGenerationJob(
+    payload: GenerationJobCreatePayload,
+  ): Promise<GenerationJob> {
+    const res = await this.request<{ job: GenerationJob }>(
+      "api/generation-jobs",
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+    return res.job;
+  }
+
+  async getGenerationJob(jobId: string): Promise<GenerationJob> {
+    const res = await this.request<{ job: GenerationJob }>(
+      `api/generation-jobs/${encodeURIComponent(jobId)}`,
+    );
+    return res.job;
+  }
+
+  async applyGenerationVariant(
+    jobId: string,
+    payload: {
+      variant_index: number;
+      card_draft_id?: string | null;
+      person_id?: string | null;
+      household_id?: string | null;
+      signer_group_id?: string | null;
+      template?: string | null;
+    },
+  ): Promise<{
+    ok: boolean;
+    draft: CardDraft;
+    variant: GenerationVariant;
+  }> {
+    return this.request(
+      `api/generation-jobs/${encodeURIComponent(jobId)}/apply`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  }
+
+  openJobEventSource(jobId: string): EventSource {
+    const url = resolveApiUrl(`api/jobs/${encodeURIComponent(jobId)}/events`);
+    return new EventSource(url, { withCredentials: true });
   }
 }
 

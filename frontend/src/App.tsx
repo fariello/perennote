@@ -4,6 +4,7 @@ import type {
   Campaign,
   CampaignItem,
   Household,
+  LLMBackend,
   MediaAsset,
   Person,
   SignerGroup,
@@ -41,6 +42,7 @@ export const App: React.FC = () => {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [signerGroups, setSignerGroups] = useState<SignerGroup[]>([]);
   const [mediaAssets, setMediaAssets] = useState<MediaAsset[]>([]);
+  const [llmBackends, setLlmBackends] = useState<LLMBackend[]>([]);
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
   const [timelinePersonId, setTimelinePersonId] = useState<string | null>(null);
   const [composerLaunch, setComposerLaunch] = useState<ComposerLaunchContext | null>(null);
@@ -83,24 +85,38 @@ export const App: React.FC = () => {
     setMediaAssets(mediaList);
   }, []);
 
+  const loadLlmBackends = useCallback(async () => {
+    const res = await apiClient.listLlmBackends();
+    setLlmBackends(res.backends);
+  }, []);
+
   const bootstrap = useCallback(async () => {
     setBootLoading(true);
     setBootError(null);
     try {
       const cfg = await apiClient.getConfig();
       setConfig(cfg);
-      const [peopleList, householdList, campaignList, groupsList, mediaList] = await Promise.all([
+      const [
+        peopleList,
+        householdList,
+        campaignList,
+        groupsList,
+        mediaList,
+        llmRes,
+      ] = await Promise.all([
         apiClient.listPeople(),
         apiClient.listHouseholds(),
         apiClient.listCampaigns(),
         apiClient.listSignerGroups(),
         apiClient.listMediaAssets(),
+        apiClient.listLlmBackends(),
       ]);
       setPeople(peopleList);
       setHouseholds(householdList);
       setCampaigns(campaignList);
       setSignerGroups(groupsList);
       setMediaAssets(mediaList);
+      setLlmBackends(llmRes.backends);
       setSelectedPersonId((prev) =>
         prev && peopleList.some((p) => p.id === prev) ? prev : peopleList[0]?.id || null,
       );
@@ -323,6 +339,7 @@ export const App: React.FC = () => {
                 households={households}
                 signerGroups={signerGroups}
                 mediaAssets={mediaAssets}
+                llmBackends={llmBackends}
                 launchContext={composerLaunch}
                 onOpenSettings={() => setActiveView("settings")}
                 onOpenSignersMedia={() => setActiveView("signers")}
@@ -355,7 +372,13 @@ export const App: React.FC = () => {
             {activeView === "settings" ? (
               <SettingsView
                 config={config}
+                signerGroups={signerGroups}
+                llmBackends={llmBackends}
                 onConfigReload={loadConfig}
+                onLlmBackendsChanged={async () => {
+                  await Promise.all([loadLlmBackends(), loadConfig()]);
+                }}
+                onSignerGroupsChanged={loadSignersAndMedia}
                 onNotify={notify}
               />
             ) : null}

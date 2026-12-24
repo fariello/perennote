@@ -31,6 +31,7 @@ from typing import Any
 
 from sqlalchemy import Engine, select, update
 
+from . import crypto as crypto_mod
 from .db_session import (
     SystemSession,
     WorkspaceScopedSession,
@@ -49,13 +50,22 @@ from .models import (
     CampaignItem,
     CardDraft,
     GenerationJob,
+    Household,
     Interaction,
     InteractionParticipant,
+    LLMBackend,
     Person,
     ScheduledJob,
     SentMessage,
+    Signer,
+    SignerGroup,
+    SignerGroupMember,
+    Workspace,
+    WorkspaceCredential,
     utc_now,
 )
+
+LLM_API_KEY_CREDENTIAL_PURPOSE = "llm_api_key"
 
 MAX_ERROR_LENGTH = 2000
 
@@ -103,6 +113,10 @@ BackgroundJobHandler = Callable[
 GenerationJobHandler = Callable[
     [WorkspaceScopedSession, GenerationJob],
     Awaitable[list[dict[str, Any]]] | list[dict[str, Any]],
+]
+GenerationRateCapHook = Callable[
+    [WorkspaceScopedSession, str, str | None, Mapping[str, Any]],
+    None,
 ]
 
 
@@ -1002,3 +1016,306 @@ class AsyncJobRunner:
                         pass
         except asyncio.CancelledError:
             raise
+
+
+def build_generation_job_handler(
+    *,
+    key_ring: crypto_mod.KeyRing | None = None,
+    key_ring_loader: Callable[[], crypto_mod.KeyRing] | None = None,
+    mode: str | None = None,
+    resolver: Callable[..., list[Any]] | None = None,
+    transport: Any | None = None,
+    executable_overrides: Mapping[str, str] | None = None,
+) -> GenerationJobHandler:
+    """Create the default async ``generation_jobs`` handler registered in ``JobRegistry``.
+
+    Runs strictly inside ``WorkspaceScopedSession``, resolves workspace writing-style
+    and signer-group overrides, decrypts API keys via canonical AAD when needed,
+    executes the configured LLM provider asynchronously, and redacts all secrets and
+    prompt content from any raised errors. Never invokes mail or social delivery.
+    """
+    from .llm_providers import (
+        GenerationPromptContext,
+        LLMConfigError,
+        LLMExecutionError,
+        LLMProviderError,
+        LLMTimeoutError,
+        build_llm_provider,
+        redact_llm_text,
+    )
+
+    def _resolve_key_ring() -> crypto_mod.KeyRing:
+        if key_ring is not None:
+            return key_ring
+        if key_ring_loader is not None:
+            return key_ring_loader()
+        return crypto_mod.load_master_keyring()
+
+    async def _handle_generation_job(
+        session: WorkspaceScopedSession,
+        job: GenerationJob,
+    ) -> list[dict[str, Any]]:
+        try:
+            req_data = json.loads(job.request_json or "{}")
+            if not isinstance(req_data, dict):
+                req_data = {}
+        except json.JSONDecodeError:
+            req_data = {}
+
+        backend_id = job.llm_backend_id or req_data.get("llm_backend_id")
+        backend: LLMBackend | None = None
+        if backend_id:
+            backend = session.scalars(
+                select(LLMBackend).where(LLMBackend.id == str(backend_id))
+            ).first()
+        if backend is None:
+            raise LLMConfigError("Configured LLM backend was not found in this workspace.")
+        if not backend.enabled:
+            raise LLMConfigError("Selected LLM backend is disabled.")
+
+        api_key = ""
+        if backend.credential_id:
+            cred = session.scalars(
+                select(WorkspaceCredential).where(
+                    WorkspaceCredential.id == backend.credential_id,
+                    WorkspaceCredential.purpose == LLM_API_KEY_CREDENTIAL_PURPOSE,
+                )
+            ).first()
+            if cred is None:
+                raise LLMConfigError("Encrypted API key credential for this LLM backend is missing.")
+            kr = _resolve_key_ring()
+            decrypted = crypto_mod.decrypt_json(
+                cred.ciphertext,
+                workspace_id=session.workspace_id,
+                credential_id=cred.id,
+                purpose=cred.purpose,
+                key_ring=kr,
+                expected_key_version=cred.key_version,
+            )
+            api_key = str(decrypted.get("api_key") or "")
+
+        ws = session.scalars(
+            select(Workspace).where(Workspace.id == session.workspace_id)
+        ).first()
+        workspace_style_md = ws.writing_style_md if ws is not None else ""
+
+        draft: CardDraft | None = None
+        if job.card_draft_id:
+            draft = session.scalars(
+                select(CardDraft).where(CardDraft.id == job.card_draft_id)
+            ).first()
+
+        person_id = str(req_data.get("person_id") or (draft.person_id if draft else "") or "").strip() or None
+        household_id = str(req_data.get("household_id") or (draft.household_id if draft else "") or "").strip() or None
+        signer_group_id = str(
+            req_data.get("signer_group_id") or (draft.signer_group_id if draft else "") or ""
+        ).strip() or None
+
+        recipient_name = ""
+        recipient_salutation = ""
+        derived_private_parts: list[str] = []
+        derived_approved_parts: list[str] = []
+
+        if person_id:
+            person = session.scalars(select(Person).where(Person.id == person_id)).first()
+            if person is not None:
+                recipient_name = person.name
+                recipient_salutation = person.salutation_name or person.name.split()[0]
+                if person.private_notes.strip():
+                    derived_private_parts.append(person.private_notes.strip())
+                if person.history.strip():
+                    derived_private_parts.append(person.history.strip())
+        elif household_id:
+            hh = session.scalars(select(Household).where(Household.id == household_id)).first()
+            if hh is not None:
+                recipient_name = hh.name
+                recipient_salutation = hh.salutation_name or hh.name
+                if hh.notes.strip():
+                    derived_private_parts.append(hh.notes.strip())
+
+        if draft is not None and draft.campaign_item_id:
+            ci = session.scalars(
+                select(CampaignItem).where(CampaignItem.id == draft.campaign_item_id)
+            ).first()
+            if ci is not None and ci.approved_detail.strip():
+                derived_approved_parts.append(ci.approved_detail.strip())
+
+        # Prior correspondence summaries for targeted recipient person(s)
+        target_person_ids = resolve_target_person_ids(
+            session,
+            person_id=person_id,
+            household_id=household_id,
+        )
+        prior_summaries: list[str] = []
+        if target_person_ids:
+            recent_interactions = list(
+                session.scalars(
+                    select(Interaction)
+                    .join(
+                        InteractionParticipant,
+                        InteractionParticipant.interaction_id == Interaction.id,
+                    )
+                    .where(InteractionParticipant.person_id.in_(target_person_ids))
+                    .order_by(Interaction.occurred_at.desc(), Interaction.id.desc())
+                    .limit(5)
+                ).all()
+            )
+            seen_int_ids: set[str] = set()
+            for item in recent_interactions:
+                if item.id in seen_int_ids:
+                    continue
+                seen_int_ids.add(item.id)
+                date_label = item.occurred_at.date().isoformat() if item.occurred_at else ""
+                parts = [p for p in (date_label, item.interaction_type, item.subject, item.summary) if p]
+                if parts:
+                    prior_summaries.append(" | ".join(parts)[:300])
+
+        # Signer group voice & style override
+        signer_group: SignerGroup | None = None
+        if signer_group_id:
+            signer_group = session.scalars(
+                select(SignerGroup).where(SignerGroup.id == signer_group_id)
+            ).first()
+        if signer_group is None:
+            signer_group = session.scalars(
+                select(SignerGroup)
+                .where(SignerGroup.is_default.is_(True))
+                .order_by(SignerGroup.created_at.asc())
+                .limit(1)
+            ).first()
+
+        signer_group_name = ""
+        signer_names: list[str] = []
+        non_signing_names: list[str] = []
+        closing_default = "Warmly,"
+        style_notes_md = ""
+        if signer_group is not None:
+            signer_group_name = signer_group.name
+            closing_default = signer_group.closing_default or "Warmly,"
+            style_notes_md = signer_group.style_notes_md or ""
+            try:
+                raw_ns = json.loads(signer_group.non_signing_names_json or "[]")
+                if isinstance(raw_ns, list):
+                    non_signing_names = [str(n).strip() for n in raw_ns if str(n).strip()]
+            except json.JSONDecodeError:
+                non_signing_names = []
+            member_rows = session.execute(
+                select(SignerGroupMember, Signer)
+                .join(Signer, Signer.id == SignerGroupMember.signer_id)
+                .where(SignerGroupMember.signer_group_id == signer_group.id)
+                .order_by(SignerGroupMember.position.asc(), SignerGroupMember.id.asc())
+            ).all()
+            for _m, signer in member_rows:
+                name_val = (signer.signature_name or signer.display_name or "").strip()
+                if name_val:
+                    signer_names.append(name_val)
+
+        req_approved = str(req_data.get("approved_context") or "").strip()
+        if req_approved:
+            approved_context = req_approved
+        else:
+            approved_context = "\n".join(derived_approved_parts)
+
+        req_private = str(req_data.get("private_context") or "").strip()
+        if req_private:
+            private_context = req_private
+        else:
+            private_context = "\n".join(derived_private_parts)
+
+        include_writing_style = bool(req_data.get("include_writing_style", True))
+        user_guidance = str(req_data.get("user_guidance") or "").strip()
+        occasion_type = str(
+            req_data.get("occasion_type") or (draft.occasion_type if draft else "") or "personal"
+        ).strip()
+        timeout_seconds = max(1.0, float(job.timeout_seconds or 60))
+
+        backend_driver = backend.driver_type
+        backend_model = backend.model
+        backend_base_url = backend.base_url
+
+        # Release any read transaction snapshot before awaiting external CLI/HTTP work.
+        session.rollback()
+
+        prompt_ctx = GenerationPromptContext(
+            recipient_name=recipient_name or str(req_data.get("recipient_name") or "Recipient"),
+            recipient_salutation=recipient_salutation or str(req_data.get("recipient_salutation") or ""),
+            occasion_type=occasion_type,
+            approved_context=approved_context,
+            private_context=private_context,
+            prior_correspondence=tuple(prior_summaries),
+            signer_group_name=signer_group_name,
+            signer_names=tuple(signer_names),
+            non_signing_names=tuple(non_signing_names),
+            closing_default=closing_default,
+            include_writing_style=include_writing_style,
+            writing_style_md=workspace_style_md,
+            style_notes_md=style_notes_md,
+            user_guidance=user_guidance,
+        )
+        secrets_to_scrub = (api_key,) if api_key else ()
+        prompt_snippets = prompt_ctx.prompt_redaction_snippets()
+
+        try:
+            provider = build_llm_provider(
+                driver_type=backend_driver,
+                model=backend_model,
+                base_url=backend_base_url,
+                api_key=api_key,
+                mode=mode,
+                resolver=resolver,
+                transport=transport,
+                executable_overrides=executable_overrides,
+            )
+            return await provider.generate_variants(
+                prompt_ctx,
+                timeout_seconds=timeout_seconds,
+            )
+        except LLMTimeoutError as exc:
+            raise LLMTimeoutError(
+                redact_llm_text(
+                    str(exc),
+                    secrets=secrets_to_scrub,
+                    prompt_snippets=prompt_snippets,
+                )
+            ) from exc
+        except LLMProviderError as exc:
+            raise LLMExecutionError(
+                redact_llm_text(
+                    str(exc),
+                    secrets=secrets_to_scrub,
+                    prompt_snippets=prompt_snippets,
+                )
+            ) from exc
+        except Exception as exc:
+            raise LLMExecutionError(
+                redact_llm_text(
+                    f"Generation failed: {exc}",
+                    secrets=secrets_to_scrub,
+                    prompt_snippets=prompt_snippets,
+                )
+            ) from exc
+
+    return _handle_generation_job
+
+
+def register_generation_job_handler(
+    registry: JobRegistry,
+    *,
+    key_ring: crypto_mod.KeyRing | None = None,
+    key_ring_loader: Callable[[], crypto_mod.KeyRing] | None = None,
+    mode: str | None = None,
+    resolver: Callable[..., list[Any]] | None = None,
+    transport: Any | None = None,
+    executable_overrides: Mapping[str, str] | None = None,
+) -> None:
+    """Register the default async ``generation_jobs`` handler on ``registry``."""
+    registry.register_generation(
+        build_generation_job_handler(
+            key_ring=key_ring,
+            key_ring_loader=key_ring_loader,
+            mode=mode,
+            resolver=resolver,
+            transport=transport,
+            executable_overrides=executable_overrides,
+        )
+    )

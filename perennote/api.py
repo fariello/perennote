@@ -15,23 +15,27 @@ import calendar
 import json
 import os
 import tempfile
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Engine, delete, func, or_, select
+from sqlalchemy import Engine, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.routing import Match, Route
 
 from . import card_renderer
 from . import config as cfg_mod
+from . import crypto as crypto_mod
+from . import llm_providers
 from . import mailer
 from . import media_pipeline
+from . import net_guard
 from . import xlsx_io
 from .auth import (
     AuthAdapter,
@@ -49,10 +53,13 @@ from .db_session import (
     resolve_database_url,
 )
 from .jobs import (
+    LLM_API_KEY_CREDENTIAL_PURPOSE,
     AsyncJobRunner,
+    GenerationRateCapHook,
     JobRegistry,
     record_sent_email_interaction,
     redact_job_error,
+    register_generation_job_handler,
     resolve_target_person_ids,
 )
 from .mail_transport import MailTransportAdapter, MailTransportError, SMTPMailTransportAdapter
@@ -92,6 +99,7 @@ from .models import (
 )
 
 MAX_XLSX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_WRITING_STYLE_BYTES = 128 * 1024
 ASYNC_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "timed_out"})
 SCHEDULED_TERMINAL_STATUSES = frozenset({"sent", "failed", "cancelled", "stale_review_required"})
 
@@ -568,6 +576,61 @@ def _workspace_profile_dict(workspace: Workspace | None, fallback_profile: dict[
     return merged
 
 
+def _extract_generation_prompt_snippets(request_json: str | None) -> tuple[str, ...]:
+    req = _parse_json_obj(request_json)
+    out: list[str] = []
+    for key in ("approved_context", "private_context", "user_guidance", "writing_style_md", "style_notes_md"):
+        val = req.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append(val.strip())
+    return tuple(out)
+
+
+def _serialize_llm_backend(backend: LLMBackend) -> dict[str, Any]:
+    return {
+        "id": backend.id,
+        "workspace_id": backend.workspace_id,
+        "name": backend.name,
+        "driver_type": backend.driver_type,
+        "is_local_cli": backend.driver_type in llm_providers.LOCAL_CLI_DRIVERS,
+        "model": backend.model,
+        "base_url": backend.base_url,
+        "has_api_key": bool(backend.credential_id),
+        "config": _parse_json_obj(backend.config_json),
+        "is_default": bool(backend.is_default),
+        "enabled": bool(backend.enabled),
+        "created_at": _iso_dt(backend.created_at),
+        "updated_at": _iso_dt(backend.updated_at),
+    }
+
+
+def _serialize_generation_job(job: GenerationJob) -> dict[str, Any]:
+    snippets = _extract_generation_prompt_snippets(job.request_json)
+    redacted_error = llm_providers.redact_llm_text(job.error or "", prompt_snippets=snippets)
+    variants = _parse_json_list(job.variants_json) if job.status == "succeeded" else []
+    req = _parse_json_obj(job.request_json)
+    return {
+        "id": job.id,
+        "job_id": job.id,
+        "workspace_id": job.workspace_id,
+        "card_draft_id": job.card_draft_id,
+        "llm_backend_id": job.llm_backend_id,
+        "status": job.status,
+        "occasion_type": str(req.get("occasion_type") or ""),
+        "signer_group_id": req.get("signer_group_id"),
+        "include_writing_style": bool(req.get("include_writing_style", True)),
+        "variants": variants,
+        "variants_count": len(variants),
+        "error": redacted_error,
+        "timeout_seconds": int(job.timeout_seconds or 60),
+        "terminal": job.status in ASYNC_TERMINAL_STATUSES,
+        "started_at": _iso_dt(job.started_at),
+        "finished_at": _iso_dt(job.finished_at),
+        "created_at": _iso_dt(job.created_at),
+        "updated_at": _iso_dt(job.updated_at),
+    }
+
+
 def _read_job_snapshot(engine: Engine, workspace_id: str, job_id: str) -> dict[str, Any] | None:
     """Open and immediately close a short-lived ``WorkspaceScopedSession`` to fetch a redacted job snapshot."""
     with open_workspace_session(engine, workspace_id) as session:
@@ -588,15 +651,15 @@ def _read_job_snapshot(engine: Engine, workspace_id: str, job_id: str) -> dict[s
 
         gen = session.scalars(select(GenerationJob).where(GenerationJob.id == job_id)).first()
         if gen is not None:
+            snippets = _extract_generation_prompt_snippets(gen.request_json)
+            variants = _parse_json_list(gen.variants_json) if gen.status == "succeeded" else []
             return {
                 "job_id": gen.id,
                 "job_kind": "generation",
                 "job_type": "generation",
                 "status": gen.status,
-                "error": redact_job_error(gen.error),
-                "variants_count": len(_parse_json_list(gen.variants_json))
-                if gen.status == "succeeded"
-                else 0,
+                "error": llm_providers.redact_llm_text(gen.error or "", prompt_snippets=snippets),
+                "variants_count": len(variants),
                 "started_at": _iso_dt(gen.started_at),
                 "finished_at": _iso_dt(gen.finished_at),
                 "updated_at": _iso_dt(gen.updated_at),
@@ -1030,6 +1093,72 @@ class SendOrScheduleRequest(BaseModel):
     note: dict[str, Any] | None = None
 
 
+class LLMBackendCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    driver_type: str = Field(..., min_length=1, max_length=64)
+    model: str = Field(default="", max_length=255)
+    base_url: str = Field(default="", max_length=2048)
+    api_key: str | None = None
+    config: dict[str, Any] = Field(default_factory=dict)
+    is_default: bool = False
+    enabled: bool = True
+
+
+class LLMBackendUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    driver_type: str | None = Field(default=None, min_length=1, max_length=64)
+    model: str | None = Field(default=None, max_length=255)
+    base_url: str | None = Field(default=None, max_length=2048)
+    api_key: str | None = None
+    clear_api_key: bool = False
+    config: dict[str, Any] | None = None
+    is_default: bool | None = None
+    enabled: bool | None = None
+
+
+class WritingStyleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    writing_style_md: str = ""
+
+
+class SignerGroupStyleNotesUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    style_notes_md: str = ""
+
+
+class GenerationJobCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    llm_backend_id: str | None = None
+    card_draft_id: str | None = None
+    person_id: str | None = None
+    household_id: str | None = None
+    signer_group_id: str | None = None
+    occasion_type: str = Field(default="personal", max_length=64)
+    approved_context: str = Field(default="", max_length=20000)
+    private_context: str = Field(default="", max_length=20000)
+    include_writing_style: bool = True
+    user_guidance: str = Field(default="", max_length=4000)
+    timeout_seconds: int = Field(default=60, ge=1, le=300)
+
+
+class ApplyGenerationVariantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    variant_index: int = Field(..., ge=0, le=10)
+    card_draft_id: str | None = None
+    person_id: str | None = None
+    household_id: str | None = None
+    signer_group_id: str | None = None
+    template: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
@@ -1054,6 +1183,13 @@ def create_app(
     max_media_upload_bytes: int = media_pipeline.DEFAULT_MAX_RAW_UPLOAD_BYTES,
     photo_max_bytes: int = media_pipeline.DEFAULT_PHOTO_MAX_BYTES,
     signature_max_bytes: int = media_pipeline.DEFAULT_SIGNATURE_MAX_BYTES,
+    key_ring: crypto_mod.KeyRing | None = None,
+    key_ring_loader: Callable[[], crypto_mod.KeyRing] | None = None,
+    perennote_mode: str | None = None,
+    net_guard_resolver: Callable[..., list[Any]] | None = None,
+    llm_http_transport: httpx.AsyncBaseTransport | None = None,
+    llm_cli_executables: Mapping[str, str] | None = None,
+    llm_pre_enqueue_hook: GenerationRateCapHook | None = None,
 ) -> FastAPI:
     """Create and wire the Perennote v1.0.0 FastAPI ASGI application."""
     paths = cfg_mod.PerennotePaths.from_data_dir(
@@ -1070,6 +1206,60 @@ def create_app(
     )
     resolved_auth: AuthAdapter = auth_adapter or build_auth_adapter_from_env(resolved_engine)
     resolved_registry = job_registry or JobRegistry()
+    if resolved_registry.get_generation() is None:
+        register_generation_job_handler(
+            resolved_registry,
+            key_ring=key_ring,
+            key_ring_loader=key_ring_loader,
+            mode=perennote_mode,
+            resolver=net_guard_resolver,
+            transport=llm_http_transport,
+            executable_overrides=llm_cli_executables,
+        )
+
+    def _resolve_key_ring() -> crypto_mod.KeyRing:
+        if key_ring is not None:
+            return key_ring
+        if key_ring_loader is not None:
+            return key_ring_loader()
+        try:
+            return crypto_mod.load_master_keyring()
+        except crypto_mod.CryptoError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Master encryption key unavailable: {exc}",
+            ) from None
+
+    def _current_mode() -> str:
+        return resolve_perennote_mode(perennote_mode)
+
+    def _local_cli_allowed() -> bool:
+        return llm_providers.is_local_cli_allowed(mode=perennote_mode)
+
+    def _llm_capabilities_for_session(session: WorkspaceScopedSession) -> dict[str, Any]:
+        backends = list(
+            session.scalars(
+                select(LLMBackend).order_by(
+                    LLMBackend.is_default.desc(),
+                    LLMBackend.name.asc(),
+                    LLMBackend.created_at.asc(),
+                )
+            ).all()
+        )
+        enabled_backends = [b for b in backends if b.enabled]
+        default_backend = next((b for b in enabled_backends if b.is_default), None)
+        if default_backend is None and len(enabled_backends) == 1:
+            default_backend = enabled_backends[0]
+        mode_val = _current_mode() or "unconfigured"
+        return {
+            "mode": mode_val,
+            "local_cli_allowed": _local_cli_allowed(),
+            "configured_backend_count": len(backends),
+            "enabled_backend_count": len(enabled_backends),
+            "default_backend_id": default_backend.id if default_backend is not None else None,
+            "supported_cli_drivers": sorted(llm_providers.LOCAL_CLI_DRIVERS),
+            "supported_http_drivers": sorted(llm_providers.HTTP_API_DRIVERS),
+        }
 
     effective_lock_path: Path | str | None = worker_lock_path
     if effective_lock_path is None and start_embedded_worker:
@@ -1111,6 +1301,7 @@ def create_app(
     app.state.job_registry = resolved_registry
     app.state.job_runner = resolved_runner
     app.state.static_dist_dir = resolved_dist
+    app.state.llm_pre_enqueue_hook = llm_pre_enqueue_hook
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Callable[..., Any]) -> Response:
@@ -1185,9 +1376,7 @@ def create_app(
         smtp_count = session.scalar(
             select(func.count(WorkspaceCredential.id)).where(WorkspaceCredential.purpose == "smtp")
         )
-        llm_count = session.scalar(
-            select(func.count(LLMBackend.id)).where(LLMBackend.enabled.is_(True))
-        )
+        llm_caps = _llm_capabilities_for_session(session)
         people_count = session.scalar(select(func.count(Person.id))) or 0
         households_count = session.scalar(select(func.count(Household.id))) or 0
         campaigns_count = session.scalar(select(func.count(Campaign.id))) or 0
@@ -1206,7 +1395,11 @@ def create_app(
             "default_footer": profile.get("default_footer", "personal"),
             "writing_style_md": ws.writing_style_md if ws is not None else "",
             "smtp_configured": bool(smtp_count),
-            "llm_backend_count": int(llm_count or 0),
+            "mode": llm_caps["mode"],
+            "local_cli_allowed": llm_caps["local_cli_allowed"],
+            "llm_backend_count": int(llm_caps["enabled_backend_count"]),
+            "llm_default_backend_id": llm_caps["default_backend_id"],
+            "llm_capabilities": llm_caps,
             "authenticated_user": ctx.user_id,
             "role": ctx.role,
             "csrf_token": csrf_token,
@@ -3768,6 +3961,874 @@ def create_app(
                 "Cache-Control": "no-store",
             },
         )
+
+    # -----------------------------------------------------------------------
+    # LLM backends CRUD, writing-style profiles, and async generation jobs
+    # -----------------------------------------------------------------------
+
+    def _validate_backend_fields(
+        *,
+        driver_type: str,
+        model: str,
+        base_url: str,
+    ) -> tuple[str, str, str]:
+        try:
+            norm_driver = llm_providers.validate_driver_type(driver_type)
+        except llm_providers.LLMConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        if norm_driver in llm_providers.LOCAL_CLI_DRIVERS:
+            if not _local_cli_allowed():
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Local CLI LLM backends are permitted only when PERENNOTE_MODE=solo."
+                    ),
+                )
+            try:
+                norm_model = llm_providers.validate_model_name(model, required=False)
+            except llm_providers.LLMConfigError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            return norm_driver, norm_model, ""
+
+        try:
+            norm_model = llm_providers.validate_model_name(model, required=True)
+        except llm_providers.LLMConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        effective_url = (base_url or "").strip()
+        if norm_driver == "anthropic" and not effective_url:
+            effective_url = llm_providers.DEFAULT_ANTHROPIC_BASE_URL
+        if not effective_url:
+            raise HTTPException(
+                status_code=422,
+                detail=f"base_url is required for {norm_driver} backend.",
+            )
+
+        public_only = not _local_cli_allowed()
+        try:
+            net_guard.validate_outbound_url(
+                effective_url,
+                mode=perennote_mode,
+                require_public=public_only,
+                resolve_dns=(public_only or net_guard_resolver is not None),
+                resolver=net_guard_resolver,
+            )
+        except net_guard.NetGuardError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        return norm_driver, norm_model, effective_url.rstrip("/")
+
+    @app.get("/api/llm-capabilities")
+    def api_llm_capabilities(
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        return _llm_capabilities_for_session(session)
+
+    @app.get("/api/llm-backends")
+    def api_list_llm_backends(
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        rows = list(
+            session.scalars(
+                select(LLMBackend).order_by(
+                    LLMBackend.is_default.desc(),
+                    LLMBackend.name.asc(),
+                    LLMBackend.created_at.asc(),
+                )
+            ).all()
+        )
+        return {
+            "backends": [_serialize_llm_backend(b) for b in rows],
+            "capabilities": _llm_capabilities_for_session(session),
+        }
+
+    @app.post("/api/llm-backends", status_code=201)
+    def api_create_llm_backend(
+        payload: LLMBackendCreate,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        norm_driver, norm_model, norm_url = _validate_backend_fields(
+            driver_type=payload.driver_type,
+            model=payload.model,
+            base_url=payload.base_url,
+        )
+        clean_name = payload.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=422, detail="Backend name must not be empty.")
+
+        raw_key = (payload.api_key or "").strip()
+        if norm_driver == "anthropic" and not raw_key:
+            raise HTTPException(
+                status_code=422,
+                detail="Anthropic Messages backend requires an API key.",
+            )
+
+        now = utc_now()
+        cred_id: str | None = None
+        if norm_driver in llm_providers.HTTP_API_DRIVERS and raw_key:
+            kr = _resolve_key_ring()
+            cred_id = new_id()
+            key_ver, env_json = crypto_mod.encrypt_json(
+                {"api_key": raw_key},
+                workspace_id=ctx.workspace_id,
+                credential_id=cred_id,
+                purpose=LLM_API_KEY_CREDENTIAL_PURPOSE,
+                key_ring=kr,
+            )
+            session.add(
+                WorkspaceCredential(
+                    id=cred_id,
+                    workspace_id=ctx.workspace_id,
+                    purpose=LLM_API_KEY_CREDENTIAL_PURPOSE,
+                    label=f"LLM Backend: {clean_name}"[:255],
+                    key_version=key_ver,
+                    ciphertext=env_json,
+                    metadata_json=json.dumps({"driver_type": norm_driver}, ensure_ascii=False),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.flush()
+
+        existing_default = session.scalars(
+            select(LLMBackend).where(
+                LLMBackend.enabled.is_(True),
+                LLMBackend.is_default.is_(True),
+            )
+        ).first()
+        make_default = bool(payload.enabled) and (
+            bool(payload.is_default) or existing_default is None
+        )
+        if make_default:
+            for other in session.scalars(
+                select(LLMBackend).where(LLMBackend.is_default.is_(True))
+            ).all():
+                other.is_default = False
+                other.updated_at = now
+
+        backend = LLMBackend(
+            workspace_id=ctx.workspace_id,
+            name=clean_name,
+            driver_type=norm_driver,
+            model=norm_model,
+            base_url=norm_url,
+            credential_id=cred_id,
+            config_json=json.dumps(payload.config or {}, ensure_ascii=False),
+            is_default=make_default,
+            enabled=bool(payload.enabled),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(backend)
+        _handle_db_commit(session)
+        return {
+            "backend": _serialize_llm_backend(backend),
+            "capabilities": _llm_capabilities_for_session(session),
+        }
+
+    @app.get("/api/llm-backends/{backend_id}")
+    def api_get_llm_backend(
+        backend_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        backend = session.scalars(select(LLMBackend).where(LLMBackend.id == backend_id)).first()
+        if backend is None:
+            raise HTTPException(status_code=404, detail="LLM backend not found.")
+        return {"backend": _serialize_llm_backend(backend)}
+
+    @app.patch("/api/llm-backends/{backend_id}")
+    @app.put("/api/llm-backends/{backend_id}")
+    def api_update_llm_backend(
+        backend_id: str,
+        payload: LLMBackendUpdate,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        backend = session.scalars(select(LLMBackend).where(LLMBackend.id == backend_id)).first()
+        if backend is None:
+            raise HTTPException(status_code=404, detail="LLM backend not found.")
+
+        updates = payload.model_dump(exclude_unset=True)
+        next_name = (
+            str(updates["name"]).strip() if "name" in updates and updates["name"] is not None else backend.name
+        )
+        if not next_name:
+            raise HTTPException(status_code=422, detail="Backend name must not be empty.")
+
+        next_driver = (
+            str(updates["driver_type"])
+            if "driver_type" in updates and updates["driver_type"] is not None
+            else backend.driver_type
+        )
+        next_model = (
+            str(updates["model"])
+            if "model" in updates and updates["model"] is not None
+            else backend.model
+        )
+        next_base_url = (
+            str(updates["base_url"])
+            if "base_url" in updates and updates["base_url"] is not None
+            else backend.base_url
+        )
+        norm_driver, norm_model, norm_url = _validate_backend_fields(
+            driver_type=next_driver,
+            model=next_model,
+            base_url=next_base_url,
+        )
+
+        now = utc_now()
+        cred_to_delete: str | None = None
+
+        if norm_driver in llm_providers.LOCAL_CLI_DRIVERS:
+            if backend.credential_id:
+                cred_to_delete = backend.credential_id
+                backend.credential_id = None
+        else:
+            api_key_provided = "api_key" in updates and updates["api_key"] is not None
+            clear_requested = bool(updates.get("clear_api_key")) or (
+                api_key_provided and str(updates["api_key"]).strip() == ""
+            )
+            if clear_requested:
+                if norm_driver == "anthropic":
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Anthropic Messages backend requires an API key.",
+                    )
+                if backend.credential_id:
+                    cred_to_delete = backend.credential_id
+                    backend.credential_id = None
+            elif api_key_provided:
+                raw_key = str(updates["api_key"]).strip()
+                kr = _resolve_key_ring()
+                if backend.credential_id:
+                    cred = session.scalars(
+                        select(WorkspaceCredential).where(
+                            WorkspaceCredential.id == backend.credential_id,
+                            WorkspaceCredential.purpose == LLM_API_KEY_CREDENTIAL_PURPOSE,
+                        )
+                    ).first()
+                    if cred is not None:
+                        key_ver, env_json = crypto_mod.encrypt_json(
+                            {"api_key": raw_key},
+                            workspace_id=ctx.workspace_id,
+                            credential_id=cred.id,
+                            purpose=LLM_API_KEY_CREDENTIAL_PURPOSE,
+                            key_ring=kr,
+                        )
+                        cred.key_version = key_ver
+                        cred.ciphertext = env_json
+                        cred.label = f"LLM Backend: {next_name}"[:255]
+                        cred.updated_at = now
+                    else:
+                        new_cid = new_id()
+                        key_ver, env_json = crypto_mod.encrypt_json(
+                            {"api_key": raw_key},
+                            workspace_id=ctx.workspace_id,
+                            credential_id=new_cid,
+                            purpose=LLM_API_KEY_CREDENTIAL_PURPOSE,
+                            key_ring=kr,
+                        )
+                        session.add(
+                            WorkspaceCredential(
+                                id=new_cid,
+                                workspace_id=ctx.workspace_id,
+                                purpose=LLM_API_KEY_CREDENTIAL_PURPOSE,
+                                label=f"LLM Backend: {next_name}"[:255],
+                                key_version=key_ver,
+                                ciphertext=env_json,
+                                metadata_json=json.dumps(
+                                    {"driver_type": norm_driver}, ensure_ascii=False
+                                ),
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                        session.flush()
+                        backend.credential_id = new_cid
+                else:
+                    new_cid = new_id()
+                    key_ver, env_json = crypto_mod.encrypt_json(
+                        {"api_key": raw_key},
+                        workspace_id=ctx.workspace_id,
+                        credential_id=new_cid,
+                        purpose=LLM_API_KEY_CREDENTIAL_PURPOSE,
+                        key_ring=kr,
+                    )
+                    session.add(
+                        WorkspaceCredential(
+                            id=new_cid,
+                            workspace_id=ctx.workspace_id,
+                            purpose=LLM_API_KEY_CREDENTIAL_PURPOSE,
+                            label=f"LLM Backend: {next_name}"[:255],
+                            key_version=key_ver,
+                            ciphertext=env_json,
+                            metadata_json=json.dumps(
+                                {"driver_type": norm_driver}, ensure_ascii=False
+                            ),
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    session.flush()
+                    backend.credential_id = new_cid
+
+            if norm_driver == "anthropic" and not backend.credential_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Anthropic Messages backend requires an API key.",
+                )
+
+        backend.name = next_name
+        backend.driver_type = norm_driver
+        backend.model = norm_model
+        backend.base_url = norm_url
+        if "config" in updates and updates["config"] is not None:
+            backend.config_json = json.dumps(updates["config"], ensure_ascii=False)
+        if "enabled" in updates and updates["enabled"] is not None:
+            backend.enabled = bool(updates["enabled"])
+            if not backend.enabled:
+                backend.is_default = False
+
+        if updates.get("is_default") is True:
+            if not backend.enabled:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Cannot mark a disabled LLM backend as default.",
+                )
+            for other in session.scalars(
+                select(LLMBackend).where(
+                    LLMBackend.id != backend.id,
+                    LLMBackend.is_default.is_(True),
+                )
+            ).all():
+                other.is_default = False
+                other.updated_at = now
+            backend.is_default = True
+        elif updates.get("is_default") is False:
+            backend.is_default = False
+
+        backend.updated_at = now
+        session.flush()
+
+        if cred_to_delete is not None:
+            old_cred = session.scalars(
+                select(WorkspaceCredential).where(WorkspaceCredential.id == cred_to_delete)
+            ).first()
+            if old_cred is not None:
+                session.delete(old_cred)
+
+        _handle_db_commit(session)
+        return {
+            "backend": _serialize_llm_backend(backend),
+            "capabilities": _llm_capabilities_for_session(session),
+        }
+
+    @app.delete("/api/llm-backends/{backend_id}")
+    def api_delete_llm_backend(
+        backend_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        backend = session.scalars(select(LLMBackend).where(LLMBackend.id == backend_id)).first()
+        if backend is None:
+            raise HTTPException(status_code=404, detail="LLM backend not found.")
+
+        old_cred_id = backend.credential_id
+        was_default = bool(backend.is_default)
+        now = utc_now()
+
+        # Preserve historical generation_jobs while satisfying composite RESTRICT FK.
+        session.execute(
+            update(GenerationJob)
+            .where(GenerationJob.llm_backend_id == backend.id)
+            .values(llm_backend_id=None, updated_at=now)
+        )
+        session.delete(backend)
+        session.flush()
+
+        if old_cred_id is not None:
+            old_cred = session.scalars(
+                select(WorkspaceCredential).where(WorkspaceCredential.id == old_cred_id)
+            ).first()
+            if old_cred is not None:
+                session.delete(old_cred)
+
+        if was_default:
+            replacement = session.scalars(
+                select(LLMBackend)
+                .where(LLMBackend.enabled.is_(True))
+                .order_by(LLMBackend.created_at.asc(), LLMBackend.id.asc())
+                .limit(1)
+            ).first()
+            if replacement is not None:
+                replacement.is_default = True
+                replacement.updated_at = now
+
+        _handle_db_commit(session)
+        return {
+            "deleted": True,
+            "id": backend_id,
+            "capabilities": _llm_capabilities_for_session(session),
+        }
+
+    # Writing-style profiles and solo-only Markdown import/export
+
+    @app.get("/api/writing-style")
+    def api_get_writing_style(
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+        groups = list(
+            session.scalars(
+                select(SignerGroup).order_by(
+                    SignerGroup.is_default.desc(),
+                    SignerGroup.name.asc(),
+                    SignerGroup.id.asc(),
+                )
+            ).all()
+        )
+        return {
+            "writing_style_md": ws.writing_style_md if ws is not None else "",
+            "solo_markdown_io_allowed": _local_cli_allowed(),
+            "signer_group_styles": [
+                {
+                    "signer_group_id": g.id,
+                    "name": g.name,
+                    "is_default": bool(g.is_default),
+                    "style_notes_md": g.style_notes_md,
+                }
+                for g in groups
+            ],
+        }
+
+    @app.put("/api/writing-style")
+    @app.patch("/api/writing-style")
+    def api_update_writing_style(
+        payload: WritingStyleUpdate,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        raw_bytes = payload.writing_style_md.encode("utf-8")
+        if len(raw_bytes) > MAX_WRITING_STYLE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Writing-style profile exceeds maximum size ({MAX_WRITING_STYLE_BYTES} bytes).",
+            )
+        ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+        if ws is None:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        ws.writing_style_md = payload.writing_style_md
+        ws.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {"ok": True, "writing_style_md": ws.writing_style_md}
+
+    @app.put("/api/signer-groups/{group_id}/style-notes")
+    @app.patch("/api/signer-groups/{group_id}/style-notes")
+    def api_update_signer_group_style_notes(
+        group_id: str,
+        payload: SignerGroupStyleNotesUpdate,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        raw_bytes = payload.style_notes_md.encode("utf-8")
+        if len(raw_bytes) > MAX_WRITING_STYLE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Signer-group style notes exceed maximum size ({MAX_WRITING_STYLE_BYTES} bytes).",
+            )
+        group = session.scalars(select(SignerGroup).where(SignerGroup.id == group_id)).first()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Signer group not found.")
+        group.style_notes_md = payload.style_notes_md
+        group.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {
+            "ok": True,
+            "signer_group_id": group.id,
+            "style_notes_md": group.style_notes_md,
+        }
+
+    @app.post("/api/writing-style/import")
+    async def api_import_writing_style_markdown(
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        signer_group_id: str | None = Form(default=None),
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        if not _local_cli_allowed():
+            raise HTTPException(
+                status_code=403,
+                detail="Markdown writing-style import is permitted only when PERENNOTE_MODE=solo.",
+            )
+
+        target_group_id = (
+            (signer_group_id or "").strip()
+            or (request.query_params.get("signer_group_id") or "").strip()
+            or None
+        )
+
+        if file is not None:
+            raw_bytes = await file.read(MAX_WRITING_STYLE_BYTES + 1)
+        else:
+            raw_bytes = await request.body()
+
+        if len(raw_bytes) > MAX_WRITING_STYLE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Markdown file exceeds maximum size ({MAX_WRITING_STYLE_BYTES} bytes).",
+            )
+        if b"\x00" in raw_bytes:
+            raise HTTPException(
+                status_code=422,
+                detail="Markdown upload contains binary NUL bytes.",
+            )
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(
+                status_code=422,
+                detail="Markdown upload must be valid UTF-8 text.",
+            ) from None
+
+        now = utc_now()
+        if target_group_id:
+            group = session.scalars(
+                select(SignerGroup).where(SignerGroup.id == target_group_id)
+            ).first()
+            if group is None:
+                raise HTTPException(status_code=404, detail="Signer group not found.")
+            group.style_notes_md = text
+            group.updated_at = now
+            _handle_db_commit(session)
+            return {
+                "ok": True,
+                "target": "signer_group",
+                "signer_group_id": group.id,
+                "style_notes_md": group.style_notes_md,
+                "byte_size": len(raw_bytes),
+            }
+
+        ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+        if ws is None:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        ws.writing_style_md = text
+        ws.updated_at = now
+        _handle_db_commit(session)
+        return {
+            "ok": True,
+            "target": "workspace",
+            "signer_group_id": None,
+            "writing_style_md": ws.writing_style_md,
+            "byte_size": len(raw_bytes),
+        }
+
+    @app.get("/api/writing-style/export")
+    def api_export_writing_style_markdown(
+        signer_group_id: str | None = Query(default=None),
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> Response:
+        if not _local_cli_allowed():
+            raise HTTPException(
+                status_code=403,
+                detail="Markdown writing-style export is permitted only when PERENNOTE_MODE=solo.",
+            )
+
+        if signer_group_id:
+            group = session.scalars(
+                select(SignerGroup).where(SignerGroup.id == signer_group_id)
+            ).first()
+            if group is None:
+                raise HTTPException(status_code=404, detail="Signer group not found.")
+            content = group.style_notes_md or ""
+            filename = "signer-group-style.md"
+        else:
+            ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+            if ws is None:
+                raise HTTPException(status_code=404, detail="Workspace not found.")
+            content = ws.writing_style_md or ""
+            filename = "writing-style.md"
+
+        return Response(
+            content=content.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    # Async generation_jobs enqueue, status/variants read, and editable-draft apply
+
+    @app.post("/api/generation-jobs", status_code=201)
+    def api_create_generation_job(
+        payload: GenerationJobCreate,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        # Validate workspace-scoped LLM backend
+        backend: LLMBackend | None = None
+        if payload.llm_backend_id:
+            backend = session.scalars(
+                select(LLMBackend).where(LLMBackend.id == payload.llm_backend_id)
+            ).first()
+            if backend is None:
+                raise HTTPException(status_code=404, detail="LLM backend not found.")
+            if not backend.enabled:
+                raise HTTPException(status_code=422, detail="Selected LLM backend is disabled.")
+        else:
+            backend = session.scalars(
+                select(LLMBackend)
+                .where(LLMBackend.enabled.is_(True), LLMBackend.is_default.is_(True))
+                .limit(1)
+            ).first()
+            if backend is None:
+                enabled_list = list(
+                    session.scalars(
+                        select(LLMBackend)
+                        .where(LLMBackend.enabled.is_(True))
+                        .order_by(LLMBackend.created_at.asc())
+                    ).all()
+                )
+                if len(enabled_list) == 1:
+                    backend = enabled_list[0]
+            if backend is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="No enabled LLM backend is configured for this workspace.",
+                )
+
+        # Enforce fail-closed local CLI gating and outbound URL validation at enqueue time
+        if backend.driver_type in llm_providers.LOCAL_CLI_DRIVERS:
+            if not _local_cli_allowed():
+                raise HTTPException(
+                    status_code=403,
+                    detail="Local CLI LLM execution is permitted only when PERENNOTE_MODE=solo.",
+                )
+        else:
+            public_only = not _local_cli_allowed()
+            try:
+                net_guard.validate_outbound_url(
+                    backend.base_url or llm_providers.DEFAULT_ANTHROPIC_BASE_URL,
+                    mode=perennote_mode,
+                    require_public=public_only,
+                    resolve_dns=(public_only or net_guard_resolver is not None),
+                    resolver=net_guard_resolver,
+                )
+            except net_guard.NetGuardError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        # Validate workspace ownership of optional card_draft, target, and signer_group
+        draft: CardDraft | None = None
+        if payload.card_draft_id:
+            draft = session.scalars(
+                select(CardDraft).where(CardDraft.id == payload.card_draft_id)
+            ).first()
+            if draft is None:
+                raise HTTPException(status_code=404, detail="Card draft not found.")
+
+        person_id = payload.person_id
+        household_id = payload.household_id
+        if person_id and household_id:
+            raise HTTPException(
+                status_code=422,
+                detail="Specify either person_id or household_id, not both.",
+            )
+        if draft is not None:
+            if person_id and draft.person_id and person_id != draft.person_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail="person_id does not match the specified card_draft.",
+                )
+            if household_id and draft.household_id and household_id != draft.household_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail="household_id does not match the specified card_draft.",
+                )
+            if not person_id and not household_id:
+                person_id = draft.person_id
+                household_id = draft.household_id
+
+        if person_id:
+            person = session.scalars(select(Person).where(Person.id == person_id)).first()
+            if person is None:
+                raise HTTPException(status_code=404, detail="Person not found.")
+        if household_id:
+            hh = session.scalars(select(Household).where(Household.id == household_id)).first()
+            if hh is None:
+                raise HTTPException(status_code=404, detail="Household not found.")
+
+        signer_group_id = payload.signer_group_id or (draft.signer_group_id if draft else None)
+        if signer_group_id:
+            sg = session.scalars(
+                select(SignerGroup).where(SignerGroup.id == signer_group_id)
+            ).first()
+            if sg is None:
+                raise HTTPException(status_code=404, detail="Signer group not found.")
+
+        request_snapshot = {
+            "llm_backend_id": backend.id,
+            "card_draft_id": draft.id if draft is not None else None,
+            "person_id": person_id,
+            "household_id": household_id,
+            "signer_group_id": signer_group_id,
+            "occasion_type": payload.occasion_type or (draft.occasion_type if draft else "personal"),
+            "approved_context": payload.approved_context,
+            "private_context": payload.private_context,
+            "include_writing_style": bool(payload.include_writing_style),
+            "user_guidance": payload.user_guidance,
+        }
+
+        # Explicit pre-enqueue rate-cap hook seam for Milestone 4 (90quq-hec44)
+        pre_enqueue = getattr(app.state, "llm_pre_enqueue_hook", None)
+        if pre_enqueue is not None:
+            pre_enqueue(session, ctx.workspace_id, backend.id, request_snapshot)
+
+        now = utc_now()
+        job = GenerationJob(
+            workspace_id=ctx.workspace_id,
+            card_draft_id=draft.id if draft is not None else None,
+            llm_backend_id=backend.id,
+            status="queued",
+            request_json=json.dumps(request_snapshot, ensure_ascii=False),
+            variants_json="[]",
+            error="",
+            timeout_seconds=int(payload.timeout_seconds),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        _handle_db_commit(session)
+        return {"job": _serialize_generation_job(job)}
+
+    @app.get("/api/generation-jobs/{job_id}")
+    def api_get_generation_job(
+        job_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        job = session.scalars(select(GenerationJob).where(GenerationJob.id == job_id)).first()
+        if job is None:
+            raise HTTPException(status_code=404, detail="Generation job not found.")
+        return {"job": _serialize_generation_job(job)}
+
+    @app.post("/api/generation-jobs/{job_id}/apply")
+    def api_apply_generation_variant(
+        job_id: str,
+        payload: ApplyGenerationVariantRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        """Apply a user-chosen variant into an editable ``card_drafts`` record (never sends)."""
+        job = session.scalars(select(GenerationJob).where(GenerationJob.id == job_id)).first()
+        if job is None:
+            raise HTTPException(status_code=404, detail="Generation job not found.")
+        if job.status != "succeeded":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot apply variant while generation job status is {job.status!r}.",
+            )
+
+        variants = _parse_json_list(job.variants_json)
+        if payload.variant_index < 0 or payload.variant_index >= len(variants):
+            raise HTTPException(
+                status_code=422,
+                detail=f"variant_index {payload.variant_index} is out of range for {len(variants)} variants.",
+            )
+        chosen = variants[payload.variant_index]
+        if not isinstance(chosen, dict):
+            raise HTTPException(status_code=422, detail="Stored variant payload is malformed.")
+
+        req_data = _parse_json_obj(job.request_json)
+        target_draft_id = payload.card_draft_id or job.card_draft_id
+        now = utc_now()
+
+        if target_draft_id:
+            draft = session.scalars(
+                select(CardDraft).where(CardDraft.id == target_draft_id)
+            ).first()
+            if draft is None:
+                raise HTTPException(status_code=404, detail="Target card draft not found.")
+            if payload.signer_group_id is not None:
+                if payload.signer_group_id:
+                    sg = session.scalars(
+                        select(SignerGroup).where(SignerGroup.id == payload.signer_group_id)
+                    ).first()
+                    if sg is None:
+                        raise HTTPException(status_code=404, detail="Signer group not found.")
+                draft.signer_group_id = payload.signer_group_id or None
+            if payload.template:
+                draft.template = payload.template
+            draft.subject = str(chosen.get("subject") or "")
+            draft.salutation = str(chosen.get("salutation") or "")
+            draft.paragraphs_json = json.dumps(
+                [str(p) for p in (chosen.get("paragraphs") or [])],
+                ensure_ascii=False,
+            )
+            draft.closing = str(chosen.get("closing") or "Warmly,")
+            draft.updated_at = now
+            _handle_db_commit(session)
+            return {"ok": True, "draft": _serialize_draft(draft), "variant": chosen}
+
+        # No existing draft specified: create a new editable card_draft for the target.
+        person_id = payload.person_id or req_data.get("person_id")
+        household_id = payload.household_id or req_data.get("household_id")
+        _validate_xor_target(person_id, household_id)
+
+        if person_id:
+            if session.scalars(select(Person).where(Person.id == person_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Person not found.")
+        if household_id:
+            if session.scalars(select(Household).where(Household.id == household_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Household not found.")
+
+        signer_group_id = payload.signer_group_id or req_data.get("signer_group_id")
+        if signer_group_id:
+            if session.scalars(select(SignerGroup).where(SignerGroup.id == signer_group_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Signer group not found.")
+
+        to_addrs = _default_to_addrs_for_target(
+            session,
+            person_id=person_id,
+            household_id=household_id,
+        )
+        draft = CardDraft(
+            workspace_id=ctx.workspace_id,
+            slug=f"gen-{new_id()[:8]}",
+            campaign_item_id=None,
+            person_id=person_id,
+            household_id=household_id,
+            signer_group_id=signer_group_id,
+            occasion_type=str(req_data.get("occasion_type") or "personal"),
+            template=payload.template or "holiday-classic",
+            to_addrs_json=json.dumps(to_addrs, ensure_ascii=False),
+            subject=str(chosen.get("subject") or ""),
+            title="Warm Regards",
+            subtitle="",
+            salutation=str(chosen.get("salutation") or ""),
+            paragraphs_json=json.dumps(
+                [str(p) for p in (chosen.get("paragraphs") or [])],
+                ensure_ascii=False,
+            ),
+            closing=str(chosen.get("closing") or "Warmly,"),
+            include_signature_image=True,
+            footer_style="personal",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(draft)
+        session.flush()
+        job.card_draft_id = draft.id
+        job.updated_at = now
+        _handle_db_commit(session)
+        return {"ok": True, "draft": _serialize_draft(draft), "variant": chosen}
 
     # -----------------------------------------------------------------------
     # Jobs inspection and DB-polled SSE (short-lived session per tick)

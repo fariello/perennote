@@ -16,6 +16,109 @@ export interface TemplateSummary {
   style?: Record<string, unknown>;
 }
 
+export type LLMDriverType =
+  | "openai_compatible"
+  | "anthropic"
+  | "agy"
+  | "opencode"
+  | "kiro-cli"
+  | "claude"
+  | "codex";
+
+export interface LLMCapabilities {
+  mode: string;
+  local_cli_allowed: boolean;
+  configured_backend_count: number;
+  enabled_backend_count: number;
+  default_backend_id: string | null;
+  supported_cli_drivers: string[];
+  supported_http_drivers: string[];
+}
+
+export interface LLMBackend {
+  id: string;
+  workspace_id: string;
+  name: string;
+  driver_type: LLMDriverType | string;
+  is_local_cli: boolean;
+  model: string;
+  base_url: string;
+  has_api_key: boolean;
+  config: Record<string, unknown>;
+  is_default: boolean;
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface LLMBackendPayload {
+  name?: string;
+  driver_type?: LLMDriverType | string;
+  model?: string;
+  base_url?: string;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  config?: Record<string, unknown>;
+  is_default?: boolean;
+  enabled?: boolean;
+}
+
+export interface GenerationVariant {
+  label: string;
+  subject: string;
+  salutation: string;
+  paragraphs: string[];
+  closing: string;
+}
+
+export interface GenerationJob {
+  id: string;
+  job_id: string;
+  workspace_id: string;
+  card_draft_id: string | null;
+  llm_backend_id: string | null;
+  status: "queued" | "running" | "succeeded" | "failed" | "timed_out" | string;
+  occasion_type: string;
+  signer_group_id: string | null;
+  include_writing_style: boolean;
+  variants: GenerationVariant[];
+  variants_count: number;
+  error: string;
+  timeout_seconds: number;
+  terminal: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface GenerationJobCreatePayload {
+  llm_backend_id?: string | null;
+  card_draft_id?: string | null;
+  person_id?: string | null;
+  household_id?: string | null;
+  signer_group_id?: string | null;
+  occasion_type?: string;
+  approved_context?: string;
+  private_context?: string;
+  include_writing_style?: boolean;
+  user_guidance?: string;
+  timeout_seconds?: number;
+}
+
+export interface JobSseSnapshot {
+  job_id: string;
+  job_kind: string;
+  job_type: string;
+  status: string;
+  error: string;
+  variants_count?: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+  updated_at?: string | null;
+  terminal: boolean;
+}
+
 export interface StudioConfig {
   workspace_id: string;
   workspace_name: string;
@@ -26,7 +129,11 @@ export interface StudioConfig {
   default_footer: string;
   writing_style_md: string;
   smtp_configured: boolean;
+  mode?: string;
+  local_cli_allowed?: boolean;
   llm_backend_count: number;
+  llm_default_backend_id?: string | null;
+  llm_capabilities?: LLMCapabilities;
   authenticated_user: string;
   role: string;
   csrf_token: string;

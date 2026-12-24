@@ -2,7 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ApiError, apiClient } from "../api/client";
 import type {
   CardDraft,
+  GenerationJob,
+  GenerationVariant,
   Household,
+  JobSseSnapshot,
+  LLMBackend,
   MediaAsset,
   Person,
   PhotoLayout,
@@ -30,6 +34,7 @@ interface ComposerViewProps {
   households: Household[];
   signerGroups: SignerGroup[];
   mediaAssets: MediaAsset[];
+  llmBackends: LLMBackend[];
   launchContext: ComposerLaunchContext | null;
   onOpenSettings: () => void;
   onOpenSignersMedia: () => void;
@@ -57,6 +62,7 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   households,
   signerGroups,
   mediaAssets,
+  llmBackends,
   launchContext,
   onOpenSettings,
   onOpenSignersMedia,
@@ -102,6 +108,238 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   const [dialogOpen, setDialogOpen] = useState(false);
   const [dialogAction, setDialogAction] = useState<"send" | "schedule">("schedule");
   const [deliveryBusy, setDeliveryBusy] = useState(false);
+
+  // LLM draft generation + SSE state
+  const [selectedBackendId, setSelectedBackendId] = useState("");
+  const [approvedContext, setApprovedContext] = useState("");
+  const [privateContext, setPrivateContext] = useState("");
+  const [userGuidance, setUserGuidance] = useState("");
+  const [includeWritingStyle, setIncludeWritingStyle] = useState(true);
+  const [genBusy, setGenBusy] = useState(false);
+  const [genJob, setGenJob] = useState<GenerationJob | null>(null);
+  const [genStatusText, setGenStatusText] = useState("");
+  const [genError, setGenError] = useState<string | null>(null);
+  const [genVariants, setGenVariants] = useState<GenerationVariant[]>([]);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const subjectInputRef = useRef<HTMLInputElement | null>(null);
+  const bodyInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const enabledLlmBackends = useMemo(
+    () => llmBackends.filter((b) => b.enabled),
+    [llmBackends],
+  );
+
+  const closeActiveEventSource = useCallback(() => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      closeActiveEventSource();
+    };
+  }, [closeActiveEventSource]);
+
+  useEffect(() => {
+    if (enabledLlmBackends.length === 0) {
+      setSelectedBackendId("");
+      return;
+    }
+    if (selectedBackendId && enabledLlmBackends.some((b) => b.id === selectedBackendId)) {
+      return;
+    }
+    const defBackend =
+      enabledLlmBackends.find((b) => b.is_default) ||
+      enabledLlmBackends.find((b) => b.id === config?.llm_default_backend_id) ||
+      enabledLlmBackends[0];
+    setSelectedBackendId(defBackend.id);
+  }, [enabledLlmBackends, selectedBackendId, config?.llm_default_backend_id]);
+
+  const activeSignerGroup = useMemo(() => {
+    if (signerGroupId) {
+      return signerGroups.find((g) => g.id === signerGroupId) || null;
+    }
+    return signerGroups.find((g) => g.is_default) || null;
+  }, [signerGroups, signerGroupId]);
+
+  const handleStartGeneration = async () => {
+    if (enabledLlmBackends.length === 0) {
+      return;
+    }
+    closeActiveEventSource();
+    setGenBusy(true);
+    setGenError(null);
+    setGenVariants([]);
+    setGenStatusText("Queueing draft generation job...");
+
+    try {
+      const chosenBackendId =
+        enabledLlmBackends.length === 1
+          ? enabledLlmBackends[0].id
+          : selectedBackendId || enabledLlmBackends[0].id;
+
+      const created = await apiClient.createGenerationJob({
+        llm_backend_id: chosenBackendId,
+        card_draft_id: activeDraftId || undefined,
+        person_id: !activeDraftId && targetKind === "person" ? targetId || undefined : undefined,
+        household_id:
+          !activeDraftId && targetKind === "household" ? targetId || undefined : undefined,
+        signer_group_id: signerGroupId || undefined,
+        occasion_type: occasionType || "personal",
+        approved_context: approvedContext,
+        private_context: privateContext,
+        include_writing_style: includeWritingStyle,
+        user_guidance: userGuidance,
+      });
+
+      setGenJob(created);
+      setGenStatusText(`Generation job ${created.status}...`);
+
+      const es = apiClient.openJobEventSource(created.id);
+      eventSourceRef.current = es;
+
+      const handleTerminalFetch = async (snapshot: JobSseSnapshot) => {
+        closeActiveEventSource();
+        try {
+          const finalJob = await apiClient.getGenerationJob(created.id);
+          setGenJob(finalJob);
+          if (finalJob.status === "succeeded") {
+            setGenVariants(finalJob.variants || []);
+            setGenStatusText(
+              `Generated ${finalJob.variants.length} editable draft variants. Review and pick one below.`,
+            );
+            setGenError(null);
+          } else {
+            const msg =
+              finalJob.error ||
+              snapshot.error ||
+              (finalJob.status === "timed_out"
+                ? "Draft generation timed out. You can retry or continue editing manually."
+                : "Draft generation failed. You can retry or continue editing manually.");
+            setGenError(msg);
+            setGenStatusText(`Generation ${finalJob.status}.`);
+          }
+        } catch (fetchErr) {
+          const msg =
+            fetchErr instanceof ApiError
+              ? fetchErr.friendlyMessage
+              : "Could not load generated variants.";
+          setGenError(msg);
+          setGenStatusText("Generation check failed.");
+        } finally {
+          setGenBusy(false);
+        }
+      };
+
+      es.addEventListener("status", (evt: Event) => {
+        const msgEvt = evt as MessageEvent<string>;
+        try {
+          const snap = JSON.parse(msgEvt.data) as JobSseSnapshot;
+          setGenStatusText(`Generation status: ${snap.status}`);
+          setGenJob((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: snap.status,
+                  error: snap.error || prev.error,
+                  terminal: snap.terminal,
+                }
+              : prev,
+          );
+          if (snap.terminal) {
+            void handleTerminalFetch(snap);
+          }
+        } catch {
+          // Ignore malformed event line
+        }
+      });
+
+      es.onerror = () => {
+        closeActiveEventSource();
+        void (async () => {
+          try {
+            const polled = await apiClient.getGenerationJob(created.id);
+            setGenJob(polled);
+            if (polled.status === "succeeded") {
+              setGenVariants(polled.variants || []);
+              setGenStatusText(
+                `Generated ${polled.variants.length} editable draft variants.`,
+              );
+              setGenError(null);
+            } else if (polled.terminal) {
+              setGenError(polled.error || `Generation ${polled.status}.`);
+              setGenStatusText(`Generation ${polled.status}.`);
+            } else {
+              setGenError("Live status stream disconnected. Retry or edit manually.");
+              setGenStatusText("Status stream interrupted.");
+            }
+          } catch {
+            setGenError("Live status stream disconnected. Retry or edit manually.");
+            setGenStatusText("Status stream interrupted.");
+          } finally {
+            setGenBusy(false);
+          }
+        })();
+      };
+    } catch (err) {
+      closeActiveEventSource();
+      const msg =
+        err instanceof ApiError
+          ? err.friendlyMessage
+          : "Failed to start draft generation.";
+      setGenError(msg);
+      setGenStatusText("Generation could not start.");
+      setGenBusy(false);
+      onNotify("err", msg);
+    }
+  };
+
+  const handleApplyVariant = async (idx: number, variant: GenerationVariant) => {
+    setSubject(variant.subject);
+    setSalutation(variant.salutation);
+    setBodyText(variant.paragraphs.join("\n\n"));
+    setClosing(variant.closing);
+
+    if (genJob && (activeDraftId || targetId)) {
+      try {
+        const res = await apiClient.applyGenerationVariant(genJob.id, {
+          variant_index: idx,
+          card_draft_id: activeDraftId || undefined,
+          person_id: !activeDraftId && targetKind === "person" ? targetId || undefined : undefined,
+          household_id:
+            !activeDraftId && targetKind === "household" ? targetId || undefined : undefined,
+          signer_group_id: signerGroupId || undefined,
+          template: templateId,
+        });
+        setActiveDraftId(res.draft.id);
+        setDrafts((prev) =>
+          prev.some((d) => d.id === res.draft.id)
+            ? prev.map((d) => (d.id === res.draft.id ? res.draft : d))
+            : [res.draft, ...prev],
+        );
+        onNotify(
+          "ok",
+          `Inserted "${variant.label}" into editable draft. Review and edit before sending.`,
+        );
+      } catch (err) {
+        onNotify(
+          "warn",
+          err instanceof ApiError
+            ? `Inserted "${variant.label}" into editor (save manually: ${err.friendlyMessage})`
+            : `Inserted "${variant.label}" into editor. Review and save before sending.`,
+        );
+      }
+    } else {
+      onNotify(
+        "ok",
+        `Inserted "${variant.label}" into editor. Review and save before sending.`,
+      );
+    }
+
+    subjectInputRef.current?.focus();
+  };
 
   const defaultEmailsForTarget = useCallback(
     (kind: "person" | "household", id: string): { emails: string[]; salutationName: string } => {
@@ -544,7 +782,7 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   }, [people, targetKind, targetId]);
 
   const recipientsList = parseToAddrsText(toAddrsText);
-  const llmCount = config?.llm_backend_count ?? 0;
+  const llmCount = enabledLlmBackends.length;
 
   return (
     <section aria-label="Card composer and sandboxed preview">
@@ -618,7 +856,7 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
               </div>
             </div>
 
-            {/* LLM Generation placeholder when zero backends configured (R-14) */}
+            {/* LLM Generation panel: 0 / 1 / >1 backend selector states (R-14, R-16, R-17) */}
             {llmCount === 0 ? (
               <div
                 id="llmDisabledPlaceholder"
@@ -652,7 +890,232 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
                   </button>
                 </div>
               </div>
-            ) : null}
+            ) : (
+              <div id="llmGeneratorPanel" className="llm-panel">
+                <div className="section-head" style={{ marginBottom: "0.5rem" }}>
+                  <div>
+                    <h3 className="section-title" style={{ fontSize: "0.96rem" }}>
+                      AI Draft Assistant
+                    </h3>
+                    {llmCount === 1 ? (
+                      <p className="muted" id="llmSingleBackendBadge">
+                        Using <strong>{enabledLlmBackends[0].name}</strong> (
+                        <code>{enabledLlmBackends[0].driver_type}</code>
+                        {enabledLlmBackends[0].model ? ` / ${enabledLlmBackends[0].model}` : ""})
+                      </p>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    id="llmOpenSettingsLinkBtn"
+                    className="btn btn-sm"
+                    onClick={onOpenSettings}
+                  >
+                    Manage Backends
+                  </button>
+                </div>
+
+                <div className="llm-notice" id="llmComposerNotice">
+                  <strong>Notice:</strong> Prompt context sent to an external HTTPS LLM API or
+                  cloud-backed CLI leaves your server for that provider. Generated variants only
+                  populate this editable draft and never auto-send.
+                </div>
+
+                {llmCount > 1 ? (
+                  <div className="field" style={{ marginBottom: "0.65rem", maxWidth: "420px" }}>
+                    <label htmlFor="composerLlmBackendSelect">LLM Backend</label>
+                    <select
+                      id="composerLlmBackendSelect"
+                      value={selectedBackendId}
+                      disabled={genBusy}
+                      onChange={(e) => setSelectedBackendId(e.target.value)}
+                    >
+                      {enabledLlmBackends.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name} — {b.driver_type}
+                          {b.model ? ` (${b.model})` : ""}
+                          {b.is_default ? " [Default]" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : null}
+
+                <div className="form-grid" style={{ marginBottom: "0.6rem" }}>
+                  <div className="field">
+                    <label htmlFor="llmApprovedContextInput">
+                      Approved facts (safe to mention in card)
+                    </label>
+                    <textarea
+                      id="llmApprovedContextInput"
+                      rows={2}
+                      value={approvedContext}
+                      onChange={(e) => setApprovedContext(e.target.value)}
+                      placeholder="Shared hike last fall, congrats on new studio..."
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="llmPrivateContextInput">
+                      Private tone context (non-disclosable — never quoted)
+                    </label>
+                    <textarea
+                      id="llmPrivateContextInput"
+                      rows={2}
+                      value={privateContext}
+                      onChange={(e) => setPrivateContext(e.target.value)}
+                      placeholder="Keep tone gentle and unhurried; avoid mentioning..."
+                    />
+                  </div>
+                </div>
+
+                <div className="field" style={{ marginBottom: "0.6rem" }}>
+                  <label htmlFor="llmUserGuidanceInput">Optional guidance</label>
+                  <input
+                    id="llmUserGuidanceInput"
+                    value={userGuidance}
+                    onChange={(e) => setUserGuidance(e.target.value)}
+                    placeholder="Two short paragraphs, warm and sincere"
+                  />
+                </div>
+
+                <div
+                  className="btn-row"
+                  style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}
+                >
+                  <div>
+                    <label className="field-inline">
+                      <input
+                        id="llmIncludeWritingStyleCheckbox"
+                        type="checkbox"
+                        checked={includeWritingStyle}
+                        onChange={(e) => setIncludeWritingStyle(e.target.checked)}
+                      />
+                      Apply workspace writing-style profile &amp; signer-group override
+                    </label>
+                    <div className="muted" id="llmActiveStyleSummary" style={{ marginTop: "0.2rem" }}>
+                      {activeSignerGroup ? (
+                        <>
+                          Voice:{" "}
+                          <strong>
+                            {activeSignerGroup.members.length +
+                              activeSignerGroup.non_signing_names.length >=
+                            2
+                              ? 'Plural ("We")'
+                              : 'Singular ("I")'}
+                          </strong>{" "}
+                          ({activeSignerGroup.name}
+                          {activeSignerGroup.style_notes_md.trim()
+                            ? " · style override active"
+                            : ""}
+                          )
+                        </>
+                      ) : (
+                        <>Voice: Singular (&quot;I&quot;) workspace default</>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    id="llmGenerateBtn"
+                    className="btn btn-primary btn-sm"
+                    disabled={genBusy}
+                    onClick={() => void handleStartGeneration()}
+                  >
+                    {genBusy ? "Generating..." : "Generate Draft Variants"}
+                  </button>
+                </div>
+
+                {/* Live SSE progress panel */}
+                {genBusy || genStatusText || genError ? (
+                  <div
+                    id="llmJobProgressPanel"
+                    className="llm-progress-box"
+                    aria-live="polite"
+                    role="status"
+                  >
+                    <div className="btn-row" style={{ justifyContent: "space-between" }}>
+                      <span>
+                        <strong>{genStatusText || "Working..."}</strong>
+                        {genJob ? (
+                          <span className="pill pill-info" style={{ marginLeft: "0.45rem" }}>
+                            {genJob.status}
+                          </span>
+                        ) : null}
+                      </span>
+                    </div>
+                    {genError ? (
+                      <div className="error-state" role="alert" style={{ marginTop: "0.55rem", textAlign: "left" }}>
+                        <p style={{ marginBottom: "0.5rem" }}>{genError}</p>
+                        <div className="btn-row">
+                          <button
+                            type="button"
+                            id="llmRetryBtn"
+                            className="btn btn-sm btn-primary"
+                            disabled={genBusy}
+                            onClick={() => void handleStartGeneration()}
+                          >
+                            Retry Generation
+                          </button>
+                          <button
+                            type="button"
+                            id="llmManualFallbackBtn"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              setGenError(null);
+                              bodyInputRef.current?.focus();
+                            }}
+                          >
+                            Continue Editing Manually
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {/* Side-by-side 2-to-3 variant picker (strictly escaped React text) */}
+                {genVariants.length > 0 ? (
+                  <div id="llmVariantPicker" aria-label="Generated draft variants">
+                    <div className="variant-grid">
+                      {genVariants.map((variant, idx) => (
+                        <article
+                          key={`${variant.label}-${idx}`}
+                          className="variant-card"
+                          data-variant-index={idx}
+                        >
+                          <div>
+                            <div className="section-head" style={{ marginBottom: "0.35rem" }}>
+                              <strong>{variant.label}</strong>
+                              <span className="variant-card-meta">Option {idx + 1}</span>
+                            </div>
+                            <div className="variant-card-meta" style={{ marginBottom: "0.35rem" }}>
+                              Subject: {variant.subject}
+                            </div>
+                            <div className="variant-card-body">
+                              <p style={{ marginBottom: "0.35rem" }}>{variant.salutation}</p>
+                              {variant.paragraphs.map((para, pIdx) => (
+                                <p key={pIdx} style={{ marginBottom: "0.35rem" }}>
+                                  {para}
+                                </p>
+                              ))}
+                              <p>{variant.closing}</p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            id={`useVariantBtn-${idx}`}
+                            className="btn btn-primary btn-sm use-variant-btn"
+                            onClick={() => void handleApplyVariant(idx, variant)}
+                          >
+                            Insert into Editable Draft
+                          </button>
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )}
 
             <div className="form-grid" style={{ marginBottom: "0.75rem" }}>
               <div className="field">
@@ -742,6 +1205,7 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
               <div className="field">
                 <label htmlFor="draftSubjectInput">Email subject</label>
                 <input
+                  ref={subjectInputRef}
                   id="draftSubjectInput"
                   value={subject}
                   onChange={(e) => setSubject(e.target.value)}
@@ -781,6 +1245,7 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
                 Card message paragraphs (separate paragraphs with a blank line)
               </label>
               <textarea
+                ref={bodyInputRef}
                 id="draftBodyInput"
                 rows={6}
                 value={bodyText}
