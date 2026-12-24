@@ -161,23 +161,12 @@ interface RequestOptions {
 }
 
 class PerennoteApiClient {
-  private lastCsrfToken = "";
-
-  setCsrfToken(token: string | undefined): void {
-    if (token && token.trim()) {
-      this.lastCsrfToken = token.trim();
-    }
-  }
-
   private buildMutationHeaders(base?: HeadersInit): Headers {
     const headers = new Headers(base);
     headers.set(CSRF_REQUESTED_WITH_HEADER, CSRF_REQUESTED_WITH_VALUE);
     const cookieToken = readCookie(CSRF_COOKIE_NAME);
     if (cookieToken) {
       headers.set(CSRF_HEADER_NAME, cookieToken);
-      this.lastCsrfToken = cookieToken;
-    } else if (this.lastCsrfToken && readCookie(CSRF_COOKIE_NAME)) {
-      headers.set(CSRF_HEADER_NAME, this.lastCsrfToken);
     }
     return headers;
   }
@@ -226,9 +215,7 @@ class PerennoteApiClient {
 
   // Config & Workspace
   async getConfig(): Promise<StudioConfig> {
-    const cfg = await this.request<StudioConfig>("api/config");
-    this.setCsrfToken(cfg.csrf_token);
-    return cfg;
+    return this.request<StudioConfig>("api/config");
   }
 
   async updateWorkspace(payload: WorkspaceUpdatePayload): Promise<{

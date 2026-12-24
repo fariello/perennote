@@ -112,7 +112,14 @@ export const HouseholdsView: React.FC<HouseholdsViewProps> = ({
 
   const filteredPeople = memberFilter.trim()
     ? people.filter((p) => p.name.toLowerCase().includes(memberFilter.trim().toLowerCase()))
-    : people.slice(0, 60);
+    : (() => {
+        const base = people.slice(0, 60);
+        const baseIds = new Set(base.map((p) => p.id));
+        const extraSelected = people.filter(
+          (p) => memberIds.includes(p.id) && !baseIds.has(p.id),
+        );
+        return extraSelected.length > 0 ? [...extraSelected, ...base] : base;
+      })();
 
   return (
     <section className="split-layout" aria-label="Households management">

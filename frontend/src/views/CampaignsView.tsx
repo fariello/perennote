@@ -193,6 +193,17 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
     }
   };
 
+  const targetPersonOptions = React.useMemo(() => {
+    const base = people.slice(0, 300);
+    if (targetKind === "person" && targetId && !base.some((p) => p.id === targetId)) {
+      const selected = people.find((p) => p.id === targetId);
+      if (selected) {
+        return [selected, ...base];
+      }
+    }
+    return base;
+  }, [people, targetKind, targetId]);
+
   const filteredItems = items.filter(
     (it) => !decisionFilter || it.decision === decisionFilter,
   );
@@ -372,7 +383,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 >
                   <option value="">Select {targetKind}...</option>
                   {targetKind === "person"
-                    ? people.slice(0, 300).map((p) => (
+                    ? targetPersonOptions.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name}
                         </option>

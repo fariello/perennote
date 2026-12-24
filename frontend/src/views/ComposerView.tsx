@@ -361,7 +361,13 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   const handleSendNow = async (opts: { mode: "live" | "test"; bcc: string }) => {
     setDeliveryBusy(true);
     try {
-      const saved = await handleSaveDraft();
+      let saved: CardDraft | null = null;
+      if (targetId || opts.mode === "live") {
+        saved = await handleSaveDraft();
+        if (!saved) {
+          return;
+        }
+      }
       const recipients = parseToAddrsText(toAddrsText);
       const res = await apiClient.sendEmail({
         draft_id: saved?.id || activeDraftId || undefined,
@@ -394,7 +400,13 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   }) => {
     setDeliveryBusy(true);
     try {
-      const saved = await handleSaveDraft();
+      let saved: CardDraft | null = null;
+      if (targetId || opts.mode === "live") {
+        saved = await handleSaveDraft();
+        if (!saved) {
+          return;
+        }
+      }
       const recipients = parseToAddrsText(toAddrsText);
       const job = await apiClient.createScheduledJob({
         draft_id: saved?.id || activeDraftId || undefined,
@@ -447,6 +459,17 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
     () => scheduledJobs.filter((j) => j.status === "stale_review_required"),
     [scheduledJobs],
   );
+
+  const personOptions = useMemo(() => {
+    const base = people.slice(0, 300);
+    if (targetKind === "person" && targetId && !base.some((p) => p.id === targetId)) {
+      const selected = people.find((p) => p.id === targetId);
+      if (selected) {
+        return [selected, ...base];
+      }
+    }
+    return base;
+  }, [people, targetKind, targetId]);
 
   const recipientsList = parseToAddrsText(toAddrsText);
   const llmCount = config?.llm_backend_count ?? 0;
@@ -565,6 +588,7 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
                 <select
                   id="draftTargetKindSelect"
                   value={targetKind}
+                  disabled={campaignItemId !== null}
                   onChange={(e) =>
                     handleTargetChange(e.target.value as "person" | "household", "")
                   }
@@ -578,11 +602,12 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
                 <select
                   id="draftTargetIdSelect"
                   value={targetId}
+                  disabled={campaignItemId !== null}
                   onChange={(e) => handleTargetChange(targetKind, e.target.value)}
                 >
                   <option value="">Select {targetKind}...</option>
                   {targetKind === "person"
-                    ? people.slice(0, 300).map((p) => (
+                    ? personOptions.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name}
                         </option>

@@ -554,6 +554,27 @@ class TestStudioUI(unittest.TestCase):
                         page.fill("#newChannelValue", "https://www.linkedin.com/in/elena-example")
                         page.click("#addChannelSubmitBtn")
                         page.wait_for_selector("text=https://www.linkedin.com/in/elena-example")
+                        linkedin_row = page.locator("tr", has_text="https://www.linkedin.com/in/elena-example")
+                        linkedin_row.get_by_role("button", name="Edit").click()
+                        page.fill(
+                            "#editChannelValueInput",
+                            "https://www.linkedin.com/in/elena-morris-updated",
+                        )
+                        page.click("#saveChannelEditBtn")
+                        page.wait_for_selector(
+                            "text=https://www.linkedin.com/in/elena-morris-updated"
+                        )
+
+                        # Add an occasion_date via the UI form and verify it appears in Today & Upcoming
+                        anniv_day = (now + timedelta(days=7)).date()
+                        page.select_option("#newOccasionType", "anniversary")
+                        page.fill("#newOccasionLabel", "Lab Founding Anniversary")
+                        page.fill(
+                            "#newOccasionDate",
+                            f"2018-{anniv_day.month:02d}-{anniv_day.day:02d}",
+                        )
+                        page.click("#addOccasionSubmitBtn")
+                        page.wait_for_selector("text=Lab Founding Anniversary")
 
                         # .xlsx export and import controls
                         with page.expect_response("**/api/xlsx/export") as resp_info:
@@ -597,10 +618,9 @@ class TestStudioUI(unittest.TestCase):
                         # Today & Upcoming lookahead + cadence filtering
                         page.click("#nav-today")
                         page.wait_for_selector("#upcomingOccasionsTable")
-                        self.assertIn(
-                            "Elena Birthday",
-                            page.locator("#upcomingOccasionsTable").inner_text(),
-                        )
+                        upcoming_text = page.locator("#upcomingOccasionsTable").inner_text()
+                        self.assertIn("Elena Birthday", upcoming_text)
+                        self.assertIn("Lab Founding Anniversary", upcoming_text)
                         overdue_text = page.locator("#overdueContactsTable").inner_text()
                         self.assertIn("Elena M. Morris", overdue_text)
                         self.assertNotIn("Marcus Vance", overdue_text)
@@ -626,14 +646,20 @@ class TestStudioUI(unittest.TestCase):
                         page.click("#addCampaignItemBtn")
                         page.wait_for_selector("#campaignItemsTable >> text=Elena M. Morris")
 
-                        # Composer: disabled LLM placeholder linking to Settings + stale_review_required warning
-                        page.click("#nav-composer")
+                        # Launch Composer directly from campaign item and save a campaign-linked draft
+                        page.locator("#campaignItemsTable tr", has_text="Elena M. Morris").get_by_role(
+                            "button", name="Compose Card"
+                        ).click()
                         page.wait_for_selector("#staleReviewWarning")
                         self.assertIn(
                             "stale_review_required",
                             page.locator("#staleReviewWarning").inner_text(),
                         )
                         self.assertTrue(page.locator("#llmGenerateDisabledBtn").is_disabled())
+                        self.assertTrue(page.locator("#draftTargetIdSelect").is_disabled())
+                        page.fill("#draftSubjectInput", "Winter Grant Congratulations")
+                        page.click("#saveDraftBtn")
+                        page.wait_for_selector("#savedDraftsTable >> text=Winter Grant Congratulations")
                         page.click("#llmGoToSettingsBtn")
                         page.wait_for_selector("#settingsView")
 
@@ -726,7 +752,13 @@ class TestStudioUI(unittest.TestCase):
                             select(CardDraft).where(CardDraft.campaign_item_id.is_(None))
                         ).all()
                     )
+                    campaign_drafts = list(
+                        session.scalars(
+                            select(CardDraft).where(CardDraft.campaign_item_id.is_not(None))
+                        ).all()
+                    )
                     self.assertGreaterEqual(len(ad_hoc_drafts), 1)
+                    self.assertGreaterEqual(len(campaign_drafts), 1)
                     interactions = list(session.scalars(select(Interaction)).all())
                     types = {i.interaction_type for i in interactions}
                     self.assertIn("email", types)
@@ -998,6 +1030,18 @@ class TestStudioUI(unittest.TestCase):
                             median_ms,
                             50.0,
                             f"Median search latency {median_ms:.2f} ms exceeded 50 ms budget.",
+                        )
+
+                        # Verify launching Composer for contact #1999 preserves selection beyond 300-row slice
+                        page.fill("#peopleSearchInput", "1999")
+                        page.wait_for_function(
+                            "document.getElementById('peopleSearchCount')?.getAttribute('data-filtered-count') === '1'"
+                        )
+                        page.click("#composeForSelectedPersonBtn")
+                        page.wait_for_selector("#draftTargetIdSelect")
+                        self.assertEqual(
+                            page.locator("#draftTargetIdSelect").input_value(),
+                            "synth-1999",
                         )
 
                         browser.close()

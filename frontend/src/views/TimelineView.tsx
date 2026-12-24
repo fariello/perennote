@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type { Household, Interaction, Person } from "../types/api";
 
@@ -104,6 +104,28 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     }
   };
 
+  const targetPersonOptions = useMemo(() => {
+    const base = people.slice(0, 300);
+    if (targetKind === "person" && targetId && !base.some((p) => p.id === targetId)) {
+      const selected = people.find((p) => p.id === targetId);
+      if (selected) {
+        return [selected, ...base];
+      }
+    }
+    return base;
+  }, [people, targetKind, targetId]);
+
+  const filterPersonOptions = useMemo(() => {
+    const base = people.slice(0, 300);
+    if (filterPersonId && !base.some((p) => p.id === filterPersonId)) {
+      const selected = people.find((p) => p.id === filterPersonId);
+      if (selected) {
+        return [selected, ...base];
+      }
+    }
+    return base;
+  }, [people, filterPersonId]);
+
   return (
     <section aria-label="Unified interaction timeline and manual logging">
       <div className="card" style={{ marginBottom: "0.9rem" }}>
@@ -143,7 +165,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
               >
                 <option value="">Select {targetKind}...</option>
                 {targetKind === "person"
-                  ? people.slice(0, 300).map((p) => (
+                  ? targetPersonOptions.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
                       </option>
@@ -226,7 +248,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
               onChange={(e) => setFilterPersonId(e.target.value)}
             >
               <option value="">All contacts</option>
-              {people.slice(0, 300).map((p) => (
+              {filterPersonOptions.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
                 </option>
