@@ -442,8 +442,21 @@ class TestWorkspaceScopedSession(unittest.TestCase):
             sa.commit()
             with self.assertRaises(db_session.TenantIsolationError):
                 sa.execute(update(Person).values(workspace_id="ws-b"))
+            with self.assertRaises(db_session.TenantIsolationError):
+                sa.execute(
+                    update(Person),
+                    [{"id": "p-a1", "workspace_id": "ws-b"}],
+                    execution_options={"synchronize_session": None},
+                )
+            sa.execute(
+                update(Person),
+                [{"id": "p-b1", "circle": "CrossTenantAttempt"}],
+                execution_options={"synchronize_session": None},
+            )
+            sa.commit()
 
         with db_session.open_system_session(self.engine, reason="verify-update") as sys_s:
+            self.assertEqual(sys_s.get(Person, "p-a1").workspace_id, "ws-a")
             self.assertEqual(sys_s.get(Person, "p-a1").circle, "UpdatedByA")
             self.assertEqual(sys_s.get(Person, "p-b1").circle, "Peers")
 
@@ -463,6 +476,13 @@ class TestWorkspaceScopedSession(unittest.TestCase):
 
             p_a1 = sa.get(Person, "p-a1")
             p_a1.workspace_id = "ws-b"
+            with self.assertRaises(db_session.TenantIsolationError):
+                sa.flush()
+            sa.rollback()
+
+            p_a1_del = sa.get(Person, "p-a1")
+            p_a1_del.workspace_id = "ws-b"
+            sa.delete(p_a1_del)
             with self.assertRaises(db_session.TenantIsolationError):
                 sa.flush()
             sa.rollback()
@@ -575,14 +595,25 @@ class TestWorkspaceScopedSession(unittest.TestCase):
                 sa.flush()
             sa.rollback()
 
-            # Direction 2c: bulk ORM update on CampaignItem causing mismatch raises inside transaction
+            # Direction 2c: bulk ORM update on CampaignItem causing mismatch raises and rolls back savepoint
             with self.assertRaises(db_session.TargetMismatchError):
                 sa.execute(
                     update(CampaignItem)
                     .where(CampaignItem.id == "ci-a1")
                     .values(person_id="p-a2")
                 )
-            sa.rollback()
+            sa.commit()
+            self.assertEqual(sa.get(CampaignItem, "ci-a1").person_id, "p-a1")
+
+            # Direction 1d: bulk ORM update on CardDraft causing mismatch raises and rolls back savepoint
+            with self.assertRaises(db_session.TargetMismatchError):
+                sa.execute(
+                    update(CardDraft)
+                    .where(CardDraft.id == "cd-good")
+                    .values(person_id="p-a2")
+                )
+            sa.commit()
+            self.assertEqual(sa.get(CardDraft, "cd-good").person_id, "p-a1")
 
             # Synchronized update of both CampaignItem and CardDraft in one transaction succeeds
             ci_loaded = sa.get(CampaignItem, "ci-a1")
@@ -753,15 +784,37 @@ class TestAEADCrypto(unittest.TestCase):
             with self.assertRaises(crypto_mod.InsecureKeyPermissionsError):
                 crypto_mod.load_master_keyring(env={"PERENNOTE_MASTER_KEY_FILE": str(key_path)})
 
-            # Multi-key env loading
-            k1 = base64.b64encode(os.urandom(32)).decode("ascii")
-            k2 = base64.b64encode(os.urandom(32)).decode("ascii")
+            # Single-key and multi-key env loading (standard base64 with trailing '=', colon, and equals)
+            raw_k1 = os.urandom(32)
+            raw_k2 = os.urandom(32)
+            k1 = base64.b64encode(raw_k1).decode("ascii")
+            k2 = base64.b64encode(raw_k2).decode("ascii")
+            self.assertTrue(k1.endswith("="))
+
+            single_b64_ring = crypto_mod.load_master_keyring(
+                env={"PERENNOTE_MASTER_KEY": k1}
+            )
+            self.assertEqual(single_b64_ring.active_version, "v1")
+            self.assertEqual(single_b64_ring.get_key("v1"), raw_k1)
+
+            single_hex_ring = crypto_mod.load_master_keyring(
+                env={"PERENNOTE_MASTER_KEY": raw_k1.hex()}
+            )
+            self.assertEqual(single_hex_ring.get_key("v1"), raw_k1)
+
+            colon_ring = crypto_mod.load_master_keyring(
+                env={"PERENNOTE_MASTER_KEYS": f"v1:{k1},v2:{k2}"}
+            )
+            self.assertEqual(colon_ring.active_version, "v2")
+            self.assertEqual(colon_ring.get_key("v1"), raw_k1)
+            self.assertEqual(colon_ring.get_key("v2"), raw_k2)
+
             env_ring = crypto_mod.load_master_keyring(
                 env={"PERENNOTE_MASTER_KEYS": f"v1={k1},v2={k2}"}
             )
             self.assertEqual(env_ring.active_version, "v2")
-            self.assertEqual(len(env_ring.get_key("v1")), 32)
-            self.assertEqual(len(env_ring.get_key("v2")), 32)
+            self.assertEqual(env_ring.get_key("v1"), raw_k1)
+            self.assertEqual(env_ring.get_key("v2"), raw_k2)
 
 
 class TestPrototypeMigrationAndCLI(unittest.TestCase):
@@ -1184,6 +1237,40 @@ class TestPrototypeMigrationAndCLI(unittest.TestCase):
                     self.assertIsNotNone(s.get(Person, "p-sentinel"))
             finally:
                 engine.dispose()
+
+            # 1b. Non-v1 target database (e.g. another SQLite DB with unrelated tables) is refused without mutation
+            unrelated_db = root / "unrelated.db"
+            u_conn = sqlite3.connect(str(unrelated_db))
+            try:
+                u_conn.execute("CREATE TABLE legacy_notes (id INTEGER PRIMARY KEY, body TEXT)")
+                u_conn.execute("INSERT INTO legacy_notes (body) VALUES ('keep-me')")
+                u_conn.commit()
+            finally:
+                u_conn.close()
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc_unrel = cli_mod.main([
+                    "migrate-proto",
+                    "--source-db",
+                    str(src_db),
+                    "--source-profile",
+                    str(src_profile),
+                    "--target-db",
+                    str(unrelated_db),
+                ])
+            self.assertNotEqual(rc_unrel, 0)
+            u_conn = sqlite3.connect(str(unrelated_db))
+            try:
+                tables_after = {
+                    row[0]
+                    for row in u_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                self.assertEqual(tables_after, {"legacy_notes"})
+            finally:
+                u_conn.close()
 
             # 2. Mid-migration failure under --overwrite rolls back completely (sentinel intact)
             def _boom(_session) -> None:

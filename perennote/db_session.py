@@ -19,6 +19,7 @@ Enforces three structural safety guarantees:
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping, Sequence
 import os
 from pathlib import Path
 from typing import Any
@@ -238,6 +239,27 @@ def _extract_dml_values(stmt: Update) -> dict[str, Any]:
     return extracted
 
 
+def _iter_param_dicts(parameters: Any) -> Iterator[Mapping[str, Any]]:
+    if isinstance(parameters, Mapping):
+        yield parameters
+    elif isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+        for entry in parameters:
+            if isinstance(entry, Mapping):
+                yield entry
+
+
+def _execute_and_verify_target_matches(
+    orm_execute_state: ORMExecuteState,
+    *,
+    workspace_id: str | None = None,
+) -> Any:
+    session = orm_execute_state.session
+    with session.begin_nested():
+        result = orm_execute_state.invoke_statement()
+        _assert_no_db_target_mismatches(session, workspace_id=workspace_id)
+        return result
+
+
 class WorkspaceScopedSession(Session):
     """Mandatory tenant-scoped SQLAlchemy session bound to exactly one ``workspace_id``."""
 
@@ -310,6 +332,11 @@ def _ws_do_orm_execute(orm_execute_state: ORMExecuteState) -> Any:
                 raise TenantIsolationError(
                     "Cannot change workspace_id across tenants via WorkspaceScopedSession."
                 )
+            for param_row in _iter_param_dicts(orm_execute_state.parameters):
+                if "workspace_id" in param_row and param_row["workspace_id"] != wid:
+                    raise TenantIsolationError(
+                        "Cannot change workspace_id across tenants via WorkspaceScopedSession."
+                    )
             orm_execute_state.statement = stmt.where(target_table.c.workspace_id == wid)
         elif target_table.name == Workspace.__tablename__:
             values = _extract_dml_values(stmt)
@@ -317,6 +344,11 @@ def _ws_do_orm_execute(orm_execute_state: ORMExecuteState) -> Any:
                 raise TenantIsolationError(
                     "Cannot change workspace id via WorkspaceScopedSession."
                 )
+            for param_row in _iter_param_dicts(orm_execute_state.parameters):
+                if "id" in param_row and param_row["id"] != wid:
+                    raise TenantIsolationError(
+                        "Cannot change workspace id via WorkspaceScopedSession."
+                    )
             orm_execute_state.statement = stmt.where(target_table.c.id == wid)
         else:
             raise TenantIsolationError(
@@ -324,9 +356,7 @@ def _ws_do_orm_execute(orm_execute_state: ORMExecuteState) -> Any:
             )
 
         if target_table.name in (CampaignItem.__tablename__, CardDraft.__tablename__):
-            result = orm_execute_state.invoke_statement()
-            _assert_no_db_target_mismatches(session, workspace_id=wid)
-            return result
+            return _execute_and_verify_target_matches(orm_execute_state, workspace_id=wid)
         return None
 
     if orm_execute_state.is_delete and isinstance(stmt, Delete):
@@ -438,9 +468,7 @@ def _sys_do_orm_execute(orm_execute_state: ORMExecuteState) -> Any:
     stmt = orm_execute_state.statement
     if orm_execute_state.is_update and isinstance(stmt, Update):
         if stmt.table.name in (CampaignItem.__tablename__, CardDraft.__tablename__):
-            result = orm_execute_state.invoke_statement()
-            _assert_no_db_target_mismatches(session)
-            return result
+            return _execute_and_verify_target_matches(orm_execute_state)
     return None
 
 

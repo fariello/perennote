@@ -293,18 +293,22 @@ def _run_alembic_upgrade_head(database_url: str) -> None:
     alembic_command.upgrade(cfg, "head")
 
 
-def _count_existing_target_rows(engine: Engine) -> int:
+def _inspect_existing_target(engine: Engine) -> tuple[int, list[str]]:
     insp = inspect(engine)
     existing = set(insp.get_table_names())
+    known_tables = set(ALL_TABLES) | {"alembic_version"}
+    unexpected_tables = sorted(
+        t for t in existing if t not in known_tables and not t.startswith("sqlite_")
+    )
     present_v1_tables = [t for t in ALL_TABLES if t in existing]
     if not present_v1_tables:
-        return 0
+        return 0, unexpected_tables
     total = 0
     with open_system_session(engine, reason="migrate-proto-preflight") as session:
         for model in _REVERSE_DELETE_MODELS:
             if model.__tablename__ in existing:
                 total += int(session.scalar(select(func.count()).select_from(model)) or 0)
-    return total
+    return total, unexpected_tables
 
 
 def migrate_prototype(
@@ -346,9 +350,14 @@ def migrate_prototype(
     if target_db_path is None or target_existed_before:
         preflight_engine = create_db_engine(resolved_url)
         try:
-            existing_rows = _count_existing_target_rows(preflight_engine)
+            existing_rows, unexpected_tables = _inspect_existing_target(preflight_engine)
         finally:
             preflight_engine.dispose()
+        if unexpected_tables and not overwrite:
+            raise TargetNotEmptyError(
+                f"Target database contains unexpected non-v1 table(s): {', '.join(unexpected_tables)}; "
+                "refusing to mutate an unrelated database without --overwrite."
+            )
         if existing_rows > 0 and not overwrite:
             raise TargetNotEmptyError(
                 f"Target database already contains {existing_rows} row(s); "

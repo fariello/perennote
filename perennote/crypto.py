@@ -338,6 +338,20 @@ def decrypt_json(
     return parsed
 
 
+def _split_versioned_entry(item: str) -> tuple[str, str] | None:
+    """Split a ``version:key`` or ``version=key`` entry without confusing trailing base64 ``=`` padding."""
+    prefix = item.rstrip("=")
+    colon_idx = prefix.find(":")
+    eq_idx = prefix.find("=")
+    if colon_idx == -1 and eq_idx == -1:
+        return None
+    if colon_idx != -1 and (eq_idx == -1 or colon_idx < eq_idx):
+        sep_idx = colon_idx
+    else:
+        sep_idx = eq_idx
+    return item[:sep_idx], item[sep_idx + 1 :]
+
+
 def _parse_keyring_text(text: str, *, active_override: str | None = None) -> KeyRing:
     stripped = text.strip()
     if not stripped:
@@ -362,19 +376,18 @@ def _parse_keyring_text(text: str, *, active_override: str | None = None) -> Key
         chosen_active = str(active) if active else sorted(decoded.keys())[-1]
         return KeyRing(keys=decoded, active_version=chosen_active)
 
-    if "," in stripped or "=" in stripped or ":" in stripped:
+    has_multi_or_version = ("," in stripped) or (_split_versioned_entry(stripped) is not None)
+    if has_multi_or_version:
         decoded_map: dict[str, bytes] = {}
         order: list[str] = []
         for entry in stripped.split(","):
             item = entry.strip()
             if not item:
                 continue
-            if "=" in item:
-                ver, val = item.split("=", 1)
-            elif ":" in item:
-                ver, val = item.split(":", 1)
-            else:
+            split = _split_versioned_entry(item)
+            if split is None:
                 raise CryptoError("Malformed multi-key entry; expected version:key or version=key.")
+            ver, val = split
             ver = ver.strip()
             if not ver:
                 raise CryptoError("Key version identifier must be non-empty.")
