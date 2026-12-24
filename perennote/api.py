@@ -1,0 +1,2887 @@
+"""FastAPI ASGI backend for Perennote v1.0.0.
+
+Provides workspace-scoped Personal Relationship Management (PRM) REST APIs,
+database-polled Server-Sent Events (SSE) for async/scheduled job progress,
+embedded single-loop async job runner wiring via FastAPI ``lifespan``,
+commit-safe orphan blob cleanup hooks, lossless ``.xlsx`` import/export, and
+optional compiled static frontend serving from ``perennote/static/dist/``
+without shadowing ``/api/*`` 404 responses.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import calendar
+import json
+import os
+import tempfile
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import Engine, delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
+
+from . import config as cfg_mod
+from . import mailer
+from . import xlsx_io
+from .auth import (
+    AuthAdapter,
+    AuthContext,
+    build_auth_adapter_from_env,
+    issue_csrf_cookie,
+    resolve_perennote_mode,
+)
+from .db_session import (
+    TargetMismatchError,
+    TenantIsolationError,
+    WorkspaceScopedSession,
+    create_db_engine,
+    open_workspace_session,
+    resolve_database_url,
+)
+from .jobs import (
+    AsyncJobRunner,
+    JobRegistry,
+    record_sent_email_interaction,
+    redact_job_error,
+    resolve_target_person_ids,
+)
+from .mail_transport import MailTransportAdapter, MailTransportError, SMTPMailTransportAdapter
+from .media_store import (
+    LocalMediaStoreAdapter,
+    MediaStoreAdapter,
+    attach_blob_cleanup_hooks,
+)
+from .models import (
+    VALID_DECISIONS,
+    VALID_OCCASION_TYPES,
+    VALID_RECURRENCES,
+    BackgroundJob,
+    Campaign,
+    CampaignItem,
+    CardDraft,
+    DirectoryEntry,
+    GenerationJob,
+    Household,
+    Interaction,
+    InteractionParticipant,
+    LLMBackend,
+    OccasionDate,
+    Person,
+    PersonChannel,
+    ScheduledJob,
+    SentMessage,
+    Workspace,
+    WorkspaceCredential,
+    new_id,
+    utc_now,
+)
+
+MAX_XLSX_UPLOAD_BYTES = 20 * 1024 * 1024
+ASYNC_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "timed_out"})
+SCHEDULED_TERMINAL_STATUSES = frozenset({"sent", "failed", "cancelled", "stale_review_required"})
+
+
+# ---------------------------------------------------------------------------
+# Serialization and helper functions
+# ---------------------------------------------------------------------------
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _iso_dt(dt: datetime | None) -> str | None:
+    utc = _as_utc(dt)
+    return utc.isoformat() if utc is not None else None
+
+
+def _parse_json_obj(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _parse_json_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def _serialize_channel(ch: PersonChannel) -> dict[str, Any]:
+    return {
+        "id": ch.id,
+        "workspace_id": ch.workspace_id,
+        "person_id": ch.person_id,
+        "channel_type": ch.channel_type,
+        "label": ch.label,
+        "value": ch.value,
+        "is_primary": bool(ch.is_primary),
+        "verified": bool(ch.verified),
+        "source": ch.source,
+        "created_at": _iso_dt(ch.created_at),
+        "updated_at": _iso_dt(ch.updated_at),
+    }
+
+
+def _serialize_occasion(occ: OccasionDate) -> dict[str, Any]:
+    return {
+        "id": occ.id,
+        "workspace_id": occ.workspace_id,
+        "person_id": occ.person_id,
+        "occasion_type": occ.occasion_type,
+        "label": occ.label,
+        "raw_date": occ.raw_date,
+        "month": occ.month,
+        "day": occ.day,
+        "year": occ.year,
+        "recurrence": occ.recurrence,
+        "notes": occ.notes,
+        "created_at": _iso_dt(occ.created_at),
+        "updated_at": _iso_dt(occ.updated_at),
+    }
+
+
+def _serialize_person(
+    p: Person,
+    *,
+    channels: list[PersonChannel] | None = None,
+    occasions: list[OccasionDate] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": p.id,
+        "workspace_id": p.workspace_id,
+        "household_id": p.household_id,
+        "name": p.name,
+        "salutation_name": p.salutation_name,
+        "circle": p.circle,
+        "history": p.history,
+        "private_notes": p.private_notes,
+        "private_notes_url": p.private_notes_url,
+        "followup_plan": p.followup_plan,
+        "geography": p.geography,
+        "affiliation": p.affiliation,
+        "position": p.position,
+        "address_source": p.address_source,
+        "address_source_url": p.address_source_url,
+        "evidence": p.evidence,
+        "evidence_url": p.evidence_url,
+        "connected_date": p.connected_date,
+        "latest_sample": p.latest_sample,
+        "keep_in_touch_days": p.keep_in_touch_days,
+        "last_contacted_at": _iso_dt(p.last_contacted_at),
+        "extra_links": _parse_json_obj(p.extra_links_json),
+        "extra_comments": _parse_json_obj(p.extra_comments_json),
+        "sort_order": p.sort_order,
+        "is_placeholder": bool(p.is_placeholder),
+        "created_at": _iso_dt(p.created_at),
+        "updated_at": _iso_dt(p.updated_at),
+    }
+    if channels is not None:
+        out["channels"] = [_serialize_channel(c) for c in channels]
+    if occasions is not None:
+        out["occasions"] = [_serialize_occasion(o) for o in occasions]
+    return out
+
+
+def _serialize_directory_entry(entry: DirectoryEntry) -> dict[str, Any]:
+    return {
+        "id": entry.id,
+        "workspace_id": entry.workspace_id,
+        "name": entry.name,
+        "status_at_import": entry.status_at_import,
+        "organization": entry.organization,
+        "role_at_export": entry.role_at_export,
+        "connected_date": entry.connected_date,
+        "messages_out_in": entry.messages_out_in,
+        "endorsements": entry.endorsements,
+        "linkedin_url": entry.linkedin_url,
+        "export_email": entry.export_email,
+        "promoted_person_id": entry.promoted_person_id,
+        "extra_links": _parse_json_obj(entry.extra_links_json),
+        "extra_comments": _parse_json_obj(entry.extra_comments_json),
+        "created_at": _iso_dt(entry.created_at),
+        "updated_at": _iso_dt(entry.updated_at),
+    }
+
+
+def _serialize_household(h: Household, members: list[Person] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": h.id,
+        "workspace_id": h.workspace_id,
+        "name": h.name,
+        "salutation_name": h.salutation_name,
+        "postal_address": h.postal_address,
+        "notes": h.notes,
+        "created_at": _iso_dt(h.created_at),
+        "updated_at": _iso_dt(h.updated_at),
+    }
+    if members is not None:
+        out["member_ids"] = [m.id for m in members]
+        out["members"] = [
+            {"id": m.id, "name": m.name, "salutation_name": m.salutation_name}
+            for m in members
+        ]
+    return out
+
+
+def _serialize_campaign(c: Campaign, counts: dict[str, int] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": c.id,
+        "workspace_id": c.workspace_id,
+        "name": c.name,
+        "occasion_type": c.occasion_type,
+        "description": c.description,
+        "status": c.status,
+        "default_template": c.default_template,
+        "created_at": _iso_dt(c.created_at),
+        "updated_at": _iso_dt(c.updated_at),
+    }
+    if counts is not None:
+        out["decision_counts"] = counts
+    return out
+
+
+def _serialize_campaign_item(ci: CampaignItem) -> dict[str, Any]:
+    return {
+        "id": ci.id,
+        "workspace_id": ci.workspace_id,
+        "campaign_id": ci.campaign_id,
+        "person_id": ci.person_id,
+        "household_id": ci.household_id,
+        "wave": ci.wave,
+        "decision": ci.decision,
+        "note_idea": ci.note_idea,
+        "note_idea_comment": ci.note_idea_comment,
+        "approved_detail": ci.approved_detail,
+        "sent_on": ci.sent_on,
+        "sort_order": ci.sort_order,
+        "created_at": _iso_dt(ci.created_at),
+        "updated_at": _iso_dt(ci.updated_at),
+    }
+
+
+def _serialize_draft(d: CardDraft) -> dict[str, Any]:
+    return {
+        "id": d.id,
+        "workspace_id": d.workspace_id,
+        "slug": d.slug,
+        "campaign_item_id": d.campaign_item_id,
+        "person_id": d.person_id,
+        "household_id": d.household_id,
+        "signer_group_id": d.signer_group_id,
+        "photo_media_asset_id": d.photo_media_asset_id,
+        "photo_layout": d.photo_layout,
+        "photo_caption": d.photo_caption,
+        "occasion_type": d.occasion_type,
+        "template": d.template,
+        "to_addrs": _parse_json_list(d.to_addrs_json),
+        "subject": d.subject,
+        "title": d.title,
+        "subtitle": d.subtitle,
+        "salutation": d.salutation,
+        "paragraphs": _parse_json_list(d.paragraphs_json),
+        "closing": d.closing,
+        "include_signature_image": bool(d.include_signature_image),
+        "footer_style": d.footer_style,
+        "created_at": _iso_dt(d.created_at),
+        "updated_at": _iso_dt(d.updated_at),
+    }
+
+
+def _serialize_interaction(
+    inter: Interaction,
+    participants: list[tuple[InteractionParticipant, Person | None]],
+) -> dict[str, Any]:
+    return {
+        "id": inter.id,
+        "workspace_id": inter.workspace_id,
+        "interaction_type": inter.interaction_type,
+        "direction": inter.direction,
+        "subject": inter.subject,
+        "summary": inter.summary,
+        "occurred_at": _iso_dt(inter.occurred_at),
+        "sent_message_id": inter.sent_message_id,
+        "social_post_id": inter.social_post_id,
+        "scheduled_job_id": inter.scheduled_job_id,
+        "participants": [
+            {
+                "id": part.id,
+                "person_id": part.person_id,
+                "role": part.role,
+                "person_name": person.name if person is not None else "",
+            }
+            for part, person in participants
+        ],
+        "created_at": _iso_dt(inter.created_at),
+        "updated_at": _iso_dt(inter.updated_at),
+    }
+
+
+def _serialize_scheduled_job(job: ScheduledJob) -> dict[str, Any]:
+    return {
+        "id": job.id,
+        "workspace_id": job.workspace_id,
+        "card_draft_id": job.card_draft_id,
+        "person_id": job.person_id,
+        "household_id": job.household_id,
+        "slug": job.slug,
+        "status": job.status,
+        "send_at": _iso_dt(job.send_at),
+        "sending_started_at": _iso_dt(job.sending_started_at),
+        "sent_at": _iso_dt(job.sent_at),
+        "cancelled_at": _iso_dt(job.cancelled_at),
+        "template": job.template,
+        "from_email": job.from_email,
+        "from_name": job.from_name,
+        "to_addr": job.to_addr,
+        "bcc": _parse_json_list(job.bcc_json),
+        "subject": job.subject,
+        "is_test": bool(job.is_test),
+        "eml_blob_key": job.eml_blob_key,
+        "sent_eml_blob_key": job.sent_eml_blob_key,
+        "error": redact_job_error(job.error),
+        "created_at": _iso_dt(job.created_at),
+        "updated_at": _iso_dt(job.updated_at),
+    }
+
+
+def _serialize_sent_message(sm: SentMessage) -> dict[str, Any]:
+    return {
+        "id": sm.id,
+        "workspace_id": sm.workspace_id,
+        "card_draft_id": sm.card_draft_id,
+        "scheduled_job_id": sm.scheduled_job_id,
+        "person_id": sm.person_id,
+        "household_id": sm.household_id,
+        "slug": sm.slug,
+        "template": sm.template,
+        "from_email": sm.from_email,
+        "to_addr": sm.to_addr,
+        "bcc": _parse_json_list(sm.bcc_json),
+        "subject": sm.subject,
+        "is_test": bool(sm.is_test),
+        "status": sm.status,
+        "eml_blob_key": sm.eml_blob_key,
+        "archive_warning": redact_job_error(sm.archive_warning),
+        "error": redact_job_error(sm.error),
+        "sent_at": _iso_dt(sm.sent_at),
+        "created_at": _iso_dt(sm.created_at),
+        "updated_at": _iso_dt(sm.updated_at),
+    }
+
+
+def _safe_date(year: int, month: int, day: int) -> date:
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day, last_day))
+
+
+def _next_occurrence_date(occ: OccasionDate, as_of: date) -> date | None:
+    if occ.month is None or occ.day is None:
+        return None
+    if not (1 <= occ.month <= 12 and 1 <= occ.day <= 31):
+        return None
+    if occ.recurrence == "annual":
+        candidate = _safe_date(as_of.year, occ.month, occ.day)
+        if candidate < as_of:
+            candidate = _safe_date(as_of.year + 1, occ.month, occ.day)
+        return candidate
+    target_year = occ.year if occ.year is not None else as_of.year
+    return _safe_date(target_year, occ.month, occ.day)
+
+
+def _default_to_addrs_for_target(
+    session: WorkspaceScopedSession,
+    *,
+    person_id: str | None,
+    household_id: str | None,
+) -> list[str]:
+    """Snapshot primary email channels for the targeted person or every member of the targeted household."""
+    person_ids = resolve_target_person_ids(
+        session,
+        person_id=person_id,
+        household_id=household_id,
+    )
+    if not person_ids:
+        return []
+
+    channels = list(
+        session.scalars(
+            select(PersonChannel)
+            .where(
+                PersonChannel.person_id.in_(person_ids),
+                PersonChannel.channel_type == "email",
+            )
+            .order_by(
+                PersonChannel.is_primary.desc(),
+                PersonChannel.verified.desc(),
+                PersonChannel.created_at.asc(),
+                PersonChannel.id.asc(),
+            )
+        ).all()
+    )
+    primary_by_person: dict[str, str] = {}
+    for ch in channels:
+        if ch.person_id not in primary_by_person and ch.value.strip():
+            primary_by_person[ch.person_id] = ch.value.strip()
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for pid in person_ids:
+        addr = primary_by_person.get(pid)
+        if addr and addr.lower() not in seen:
+            seen.add(addr.lower())
+            result.append(addr)
+    return result
+
+
+def _validate_xor_target(person_id: str | None, household_id: str | None) -> None:
+    has_person = bool(person_id and person_id.strip())
+    has_household = bool(household_id and household_id.strip())
+    if has_person == has_household:
+        raise HTTPException(
+            status_code=422,
+            detail="Exactly one of person_id or household_id must be provided (exclusive-OR).",
+        )
+
+
+def _workspace_profile_dict(workspace: Workspace | None, fallback_profile: dict[str, Any]) -> dict[str, Any]:
+    merged = json.loads(json.dumps(fallback_profile))
+    if workspace is not None:
+        if workspace.from_name:
+            merged["from_name"] = workspace.from_name
+        if workspace.from_email:
+            merged["from_email"] = workspace.from_email
+        if workspace.default_bcc_email is not None:
+            merged["default_bcc_email"] = workspace.default_bcc_email
+        if workspace.location:
+            merged["location"] = workspace.location
+        if workspace.default_footer_key:
+            merged["default_footer"] = workspace.default_footer_key
+        settings = _parse_json_obj(workspace.settings_json)
+        if isinstance(settings.get("footers"), dict):
+            merged["footers"] = settings["footers"]
+        if settings.get("signature_name"):
+            merged["signature_name"] = settings["signature_name"]
+    return merged
+
+
+def _read_job_snapshot(engine: Engine, workspace_id: str, job_id: str) -> dict[str, Any] | None:
+    """Open and immediately close a short-lived ``WorkspaceScopedSession`` to fetch a redacted job snapshot."""
+    with open_workspace_session(engine, workspace_id) as session:
+        bg = session.scalars(select(BackgroundJob).where(BackgroundJob.id == job_id)).first()
+        if bg is not None:
+            return {
+                "job_id": bg.id,
+                "job_kind": "background",
+                "job_type": bg.job_type,
+                "status": bg.status,
+                "error": redact_job_error(bg.error),
+                "result": _parse_json_obj(bg.result_json) if bg.status == "succeeded" else {},
+                "started_at": _iso_dt(bg.started_at),
+                "finished_at": _iso_dt(bg.finished_at),
+                "updated_at": _iso_dt(bg.updated_at),
+                "terminal": bg.status in ASYNC_TERMINAL_STATUSES,
+            }
+
+        gen = session.scalars(select(GenerationJob).where(GenerationJob.id == job_id)).first()
+        if gen is not None:
+            return {
+                "job_id": gen.id,
+                "job_kind": "generation",
+                "job_type": "generation",
+                "status": gen.status,
+                "error": redact_job_error(gen.error),
+                "variants_count": len(_parse_json_list(gen.variants_json))
+                if gen.status == "succeeded"
+                else 0,
+                "started_at": _iso_dt(gen.started_at),
+                "finished_at": _iso_dt(gen.finished_at),
+                "updated_at": _iso_dt(gen.updated_at),
+                "terminal": gen.status in ASYNC_TERMINAL_STATUSES,
+            }
+
+        sched = session.scalars(select(ScheduledJob).where(ScheduledJob.id == job_id)).first()
+        if sched is not None:
+            return {
+                "job_id": sched.id,
+                "job_kind": "scheduled",
+                "job_type": "scheduled_email",
+                "status": sched.status,
+                "error": redact_job_error(sched.error),
+                "send_at": _iso_dt(sched.send_at),
+                "sent_at": _iso_dt(sched.sent_at),
+                "updated_at": _iso_dt(sched.updated_at),
+                "terminal": sched.status in SCHEDULED_TERMINAL_STATUSES,
+            }
+    return None
+
+
+def _handle_db_commit(session: WorkspaceScopedSession) -> None:
+    try:
+        session.commit()
+    except TargetMismatchError as exc:
+        session.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except TenantIsolationError as exc:
+        session.rollback()
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except IntegrityError as exc:
+        session.rollback()
+        msg = str(exc.orig or exc)
+        lower = msg.lower()
+        if "check constraint" in lower or "xor" in lower or "valid" in lower:
+            raise HTTPException(status_code=422, detail=f"Constraint violation: {msg}") from None
+        raise HTTPException(status_code=409, detail=f"Database integrity conflict: {msg}") from None
+
+
+# ---------------------------------------------------------------------------
+# Pydantic request schemas
+# ---------------------------------------------------------------------------
+
+
+class ChannelInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel_type: str = Field(..., min_length=1, max_length=32)
+    label: str = Field(default="", max_length=64)
+    value: str = Field(..., min_length=1)
+    is_primary: bool = False
+    verified: bool = False
+    source: str = Field(default="", max_length=255)
+
+
+class ChannelUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel_type: str | None = Field(default=None, min_length=1, max_length=32)
+    label: str | None = Field(default=None, max_length=64)
+    value: str | None = Field(default=None, min_length=1)
+    is_primary: bool | None = None
+    verified: bool | None = None
+    source: str | None = Field(default=None, max_length=255)
+
+
+class OccasionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    person_id: str | None = None
+    occasion_type: str = Field(..., min_length=1, max_length=32)
+    label: str = Field(default="", max_length=255)
+    raw_date: str = Field(default="", max_length=64)
+    month: int | None = Field(default=None, ge=1, le=12)
+    day: int | None = Field(default=None, ge=1, le=31)
+    year: int | None = Field(default=None, ge=1, le=9999)
+    recurrence: str = Field(default="annual", max_length=32)
+    notes: str = ""
+
+
+class OccasionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    occasion_type: str | None = Field(default=None, min_length=1, max_length=32)
+    label: str | None = Field(default=None, max_length=255)
+    raw_date: str | None = Field(default=None, max_length=64)
+    month: int | None = Field(default=None, ge=1, le=12)
+    day: int | None = Field(default=None, ge=1, le=31)
+    year: int | None = Field(default=None, ge=1, le=9999)
+    recurrence: str | None = Field(default=None, max_length=32)
+    notes: str | None = None
+
+
+class PersonCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    household_id: str | None = None
+    salutation_name: str = ""
+    circle: str = ""
+    history: str = ""
+    private_notes: str = ""
+    private_notes_url: str = ""
+    followup_plan: str = ""
+    geography: str = ""
+    affiliation: str = ""
+    position: str = ""
+    address_source: str = ""
+    address_source_url: str = ""
+    evidence: str = ""
+    evidence_url: str = ""
+    connected_date: str = ""
+    latest_sample: str = ""
+    keep_in_touch_days: int | None = Field(default=None, ge=1, le=3650)
+    last_contacted_at: datetime | None = None
+    extra_links: dict[str, str] = Field(default_factory=dict)
+    extra_comments: dict[str, str] = Field(default_factory=dict)
+    sort_order: int = 100000
+    is_placeholder: bool = False
+    channels: list[ChannelInput] = Field(default_factory=list)
+    occasions: list[OccasionInput] = Field(default_factory=list)
+
+
+class PersonUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    household_id: str | None = None
+    salutation_name: str | None = None
+    circle: str | None = None
+    history: str | None = None
+    private_notes: str | None = None
+    private_notes_url: str | None = None
+    followup_plan: str | None = None
+    geography: str | None = None
+    affiliation: str | None = None
+    position: str | None = None
+    address_source: str | None = None
+    address_source_url: str | None = None
+    evidence: str | None = None
+    evidence_url: str | None = None
+    connected_date: str | None = None
+    latest_sample: str | None = None
+    keep_in_touch_days: int | None = Field(default=None, ge=1, le=3650)
+    last_contacted_at: datetime | None = None
+    extra_links: dict[str, str] | None = None
+    extra_comments: dict[str, str] | None = None
+    sort_order: int | None = None
+    is_placeholder: bool | None = None
+
+
+class DirectoryEntryCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    status_at_import: str = ""
+    organization: str = ""
+    role_at_export: str = ""
+    connected_date: str = ""
+    messages_out_in: str = ""
+    endorsements: str = ""
+    linkedin_url: str = ""
+    export_email: str = ""
+
+
+class DirectoryPromoteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    circle: str = ""
+    salutation_name: str = ""
+    campaign_id: str | None = None
+    wave: str = ""
+
+
+class HouseholdCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    salutation_name: str = ""
+    postal_address: str = ""
+    notes: str = ""
+    member_ids: list[str] = Field(default_factory=list)
+
+
+class HouseholdUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    salutation_name: str | None = None
+    postal_address: str | None = None
+    notes: str | None = None
+    member_ids: list[str] | None = None
+
+
+class CampaignCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    occasion_type: str = "holiday"
+    description: str = ""
+    status: str = "active"
+    default_template: str = "holiday-classic"
+
+
+class CampaignUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    occasion_type: str | None = None
+    description: str | None = None
+    status: str | None = None
+    default_template: str | None = None
+
+
+class CampaignItemCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    person_id: str | None = None
+    household_id: str | None = None
+    wave: str = ""
+    decision: str = "Review"
+    note_idea: str = ""
+    note_idea_comment: str = ""
+    approved_detail: str = ""
+    sent_on: str = ""
+    sort_order: int = 100000
+
+
+class CampaignItemUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    person_id: str | None = None
+    household_id: str | None = None
+    wave: str | None = None
+    decision: str | None = None
+    note_idea: str | None = None
+    note_idea_comment: str | None = None
+    approved_detail: str | None = None
+    sent_on: str | None = None
+    sort_order: int | None = None
+
+
+class CardDraftCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = ""
+    campaign_item_id: str | None = None
+    person_id: str | None = None
+    household_id: str | None = None
+    signer_group_id: str | None = None
+    photo_media_asset_id: str | None = None
+    photo_layout: str = "none"
+    photo_caption: str = ""
+    occasion_type: str = "holiday"
+    template: str = "holiday-classic"
+    to_addrs: list[str] | None = None
+    subject: str = ""
+    title: str = ""
+    subtitle: str = ""
+    salutation: str = ""
+    paragraphs: list[str] = Field(default_factory=list)
+    closing: str = "Warmly,"
+    include_signature_image: bool = True
+    footer_style: str = "personal"
+
+
+class CardDraftUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str | None = None
+    campaign_item_id: str | None = None
+    person_id: str | None = None
+    household_id: str | None = None
+    signer_group_id: str | None = None
+    photo_media_asset_id: str | None = None
+    photo_layout: str | None = None
+    photo_caption: str | None = None
+    occasion_type: str | None = None
+    template: str | None = None
+    to_addrs: list[str] | None = None
+    subject: str | None = None
+    title: str | None = None
+    subtitle: str | None = None
+    salutation: str | None = None
+    paragraphs: list[str] | None = None
+    closing: str | None = None
+    include_signature_image: bool | None = None
+    footer_style: str | None = None
+
+
+class InteractionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    interaction_type: str = Field(..., min_length=1, max_length=32)
+    direction: str = Field(default="outbound", max_length=16)
+    subject: str = ""
+    summary: str = ""
+    occurred_at: datetime | None = None
+    person_id: str | None = None
+    household_id: str | None = None
+    participant_person_ids: list[str] = Field(default_factory=list)
+
+
+class WorkspaceUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    from_name: str | None = None
+    from_email: str | None = None
+    default_bcc_email: str | None = None
+    location: str | None = None
+    default_footer_key: str | None = None
+    writing_style_md: str | None = None
+
+
+class PreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    note: dict[str, Any] | None = None
+    from_email: str | None = None
+    template: str | None = None
+    subject: str | None = None
+    title: str | None = None
+    subtitle: str | None = None
+    salutation: str | None = None
+    paragraphs: list[str] | str | None = None
+    closing: str | None = None
+    include_signature_image: bool | None = None
+    footer_style: str | None = None
+
+
+class SendOrScheduleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draft_id: str | None = None
+    person_id: str | None = None
+    household_id: str | None = None
+    mode: str = "live"
+    send_at: str | None = None
+    to: str | None = None
+    to_addrs: list[str] | None = None
+    bcc: list[str] | str | None = None
+    from_email: str | None = None
+    from_name: str | None = None
+    credential_id: str | None = None
+    note: dict[str, Any] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Application factory
+# ---------------------------------------------------------------------------
+
+
+def create_app(
+    *,
+    engine: Engine | None = None,
+    data_dir: Path | str | None = None,
+    media_store: MediaStoreAdapter | None = None,
+    mail_transport: MailTransportAdapter | None = None,
+    auth_adapter: AuthAdapter | None = None,
+    job_registry: JobRegistry | None = None,
+    job_runner: AsyncJobRunner | None = None,
+    start_embedded_worker: bool = True,
+    worker_lock_path: Path | str | None = None,
+    templates_dir: Path = cfg_mod.TEMPLATES_DIR,
+    assets_dir: Path = cfg_mod.ASSETS_DIR,
+    static_dist_dir: Path | str | None = None,
+    sse_poll_interval: float = 0.25,
+    max_xlsx_bytes: int = MAX_XLSX_UPLOAD_BYTES,
+) -> FastAPI:
+    """Create and wire the Perennote v1.0.0 FastAPI ASGI application."""
+    paths = cfg_mod.PerennotePaths.from_data_dir(
+        data_dir,
+        templates_dir=templates_dir,
+        assets_dir=assets_dir,
+    )
+    resolved_engine = engine or create_db_engine(resolve_database_url(data_dir=paths.data_dir))
+    resolved_media_store: MediaStoreAdapter = media_store or LocalMediaStoreAdapter(
+        paths.data_dir / "media"
+    )
+    resolved_mail_transport: MailTransportAdapter = mail_transport or SMTPMailTransportAdapter(
+        media_store=resolved_media_store
+    )
+    resolved_auth: AuthAdapter = auth_adapter or build_auth_adapter_from_env(resolved_engine)
+    resolved_registry = job_registry or JobRegistry()
+
+    effective_lock_path: Path | str | None = worker_lock_path
+    if effective_lock_path is None and start_embedded_worker:
+        effective_lock_path = paths.data_dir / ".perennote-worker.lock"
+
+    resolved_runner = job_runner or AsyncJobRunner(
+        engine=resolved_engine,
+        media_store=resolved_media_store,
+        mail_transport=resolved_mail_transport,
+        registry=resolved_registry,
+        lock_path=effective_lock_path,
+    )
+    resolved_dist = Path(static_dist_dir) if static_dist_dir is not None else (cfg_mod.STATIC_DIR / "dist")
+    poll_interval = max(0.01, float(sse_poll_interval))
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        detach_blob_hooks = attach_blob_cleanup_hooks(
+            WorkspaceScopedSession,
+            resolved_media_store,
+        )
+        try:
+            if start_embedded_worker:
+                await resolved_runner.start()
+            yield
+        finally:
+            if start_embedded_worker:
+                await resolved_runner.stop()
+            detach_blob_hooks()
+
+    app = FastAPI(title="Perennote", version="1.0.0", lifespan=lifespan)
+
+    # Expose runtime collaborators on app.state for downstream milestones and tests.
+    app.state.engine = resolved_engine
+    app.state.paths = paths
+    app.state.media_store = resolved_media_store
+    app.state.mail_transport = resolved_mail_transport
+    app.state.auth_adapter = resolved_auth
+    app.state.job_registry = resolved_registry
+    app.state.job_runner = resolved_runner
+    app.state.static_dist_dir = resolved_dist
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Callable[..., Any]) -> Response:
+        response: Response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path.startswith("/api/"):
+            ctype = (response.headers.get("content-type") or "").lower()
+            if "text/event-stream" in ctype:
+                response.headers["Cache-Control"] = "no-cache"
+                response.headers["X-Accel-Buffering"] = "no"
+            elif "cache-control" not in response.headers:
+                response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def get_auth_context(request: Request) -> AuthContext:
+        ctx = resolved_auth.authenticate(request)
+        resolved_auth.validate_csrf(request, ctx)
+        return ctx
+
+    def get_workspace_session(
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> Iterator[WorkspaceScopedSession]:
+        with open_workspace_session(resolved_engine, ctx.workspace_id) as session:
+            yield session
+
+    app.state.get_auth_context = get_auth_context
+    app.state.get_workspace_session = get_workspace_session
+
+    # -----------------------------------------------------------------------
+    # Health, auth, workspace config, templates, preview
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "version": "1.0.0",
+            "mode": resolve_perennote_mode() or "unconfigured",
+        }
+
+    @app.get("/api/auth/me")
+    def api_auth_me(
+        request: Request,
+        response: Response,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        secure = request.url.scheme == "https" or (
+            (request.headers.get("x-forwarded-proto") or "").strip().lower() == "https"
+        )
+        csrf_token = issue_csrf_cookie(response, secure=secure)
+        return {
+            "workspace_id": ctx.workspace_id,
+            "user_id": ctx.user_id,
+            "email": ctx.email,
+            "role": ctx.role,
+            "is_instance_admin": ctx.is_instance_admin,
+            "auth_method": ctx.auth_method,
+            "csrf_token": csrf_token,
+        }
+
+    @app.get("/api/config")
+    def api_config(
+        request: Request,
+        response: Response,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+        profile = _workspace_profile_dict(ws, cfg_mod.load_profile(paths))
+        location = str(profile.get("location") or "")
+        smtp_count = session.scalar(
+            select(func.count(WorkspaceCredential.id)).where(WorkspaceCredential.purpose == "smtp")
+        )
+        llm_count = session.scalar(
+            select(func.count(LLMBackend.id)).where(LLMBackend.enabled.is_(True))
+        )
+        people_count = session.scalar(select(func.count(Person.id))) or 0
+        households_count = session.scalar(select(func.count(Household.id))) or 0
+        campaigns_count = session.scalar(select(func.count(Campaign.id))) or 0
+
+        secure = request.url.scheme == "https" or (
+            (request.headers.get("x-forwarded-proto") or "").strip().lower() == "https"
+        )
+        csrf_token = issue_csrf_cookie(response, secure=secure)
+        return {
+            "workspace_id": ctx.workspace_id,
+            "workspace_name": ws.name if ws is not None else "Personal",
+            "from_email": profile.get("from_email", ""),
+            "from_name": profile.get("from_name", ""),
+            "default_bcc_email": profile.get("default_bcc_email", ""),
+            "location": location,
+            "default_footer": profile.get("default_footer", "personal"),
+            "writing_style_md": ws.writing_style_md if ws is not None else "",
+            "smtp_configured": bool(smtp_count),
+            "llm_backend_count": int(llm_count or 0),
+            "authenticated_user": ctx.user_id,
+            "role": ctx.role,
+            "csrf_token": csrf_token,
+            "current_month_year": mailer.current_month_year(),
+            "categories": mailer.CATEGORIES,
+            "templates": mailer.load_templates(paths.templates_dir, location=location),
+            "summary": {
+                "people": int(people_count),
+                "households": int(households_count),
+                "campaigns": int(campaigns_count),
+            },
+        }
+
+    @app.patch("/api/workspace")
+    def api_update_workspace(
+        payload: WorkspaceUpdate,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+        if ws is None:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        for field_name, val in updates.items():
+            setattr(ws, field_name, val)
+        ws.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {
+            "workspace": {
+                "id": ws.id,
+                "name": ws.name,
+                "slug": ws.slug,
+                "from_name": ws.from_name,
+                "from_email": ws.from_email,
+                "default_bcc_email": ws.default_bcc_email,
+                "location": ws.location,
+                "default_footer_key": ws.default_footer_key,
+                "writing_style_md": ws.writing_style_md,
+            }
+        }
+
+    @app.get("/api/templates")
+    def api_templates(
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+        location = ws.location if ws is not None else ""
+        return {
+            "categories": mailer.CATEGORIES,
+            "templates": mailer.load_templates(paths.templates_dir, location=location),
+        }
+
+    @app.post("/api/preview")
+    def api_preview(
+        payload: PreviewRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+        profile = _workspace_profile_dict(ws, cfg_mod.load_profile(paths))
+        location = str(profile.get("location") or "")
+        raw_data = payload.model_dump(exclude_none=True)
+        note_payload = raw_data.get("note") if isinstance(raw_data.get("note"), dict) else raw_data
+        try:
+            note = mailer.normalize_note(
+                note_payload,
+                validate_slug_strict=False,
+                default_footer=str(profile.get("default_footer") or "personal"),
+            )
+            template = mailer.get_template(
+                note["template"],
+                paths.templates_dir,
+                location=location,
+            )
+            from_email = str(raw_data.get("from_email") or profile.get("from_email") or "").strip()
+            linen_path = paths.assets_dir / "linen.png"
+            linen_uri = mailer.png_data_uri(linen_path) if linen_path.is_file() else None
+            emblem_name = template.get("style", {}).get("emblem_png")
+            emblem_path = mailer.resolve_emblem_path(emblem_name, paths.assets_dir)
+            emblem_uri = mailer.png_data_uri(emblem_path) if emblem_path else None
+            rendered_html = mailer.build_card_html(
+                note,
+                template,
+                profile,
+                img_src=None,
+                paper_bg_src=linen_uri,
+                emblem_src=emblem_uri,
+                from_email=from_email,
+            )
+            rendered_text = mailer.build_plain_text(note, profile, from_email=from_email)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return {"html": rendered_html, "text": rendered_text}
+
+    # -----------------------------------------------------------------------
+    # People and PersonChannels
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/people")
+    def api_list_people(
+        q: str = "",
+        circle: str = "",
+        household_id: str = "",
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(Person).order_by(Person.sort_order.asc(), Person.name.asc(), Person.id.asc())
+        if circle.strip():
+            stmt = stmt.where(Person.circle == circle.strip())
+        if household_id.strip():
+            stmt = stmt.where(Person.household_id == household_id.strip())
+        if q.strip():
+            pat = f"%{q.strip()}%"
+            stmt = stmt.where(
+                or_(
+                    Person.name.ilike(pat),
+                    Person.salutation_name.ilike(pat),
+                    Person.affiliation.ilike(pat),
+                    Person.position.ilike(pat),
+                    Person.circle.ilike(pat),
+                    Person.geography.ilike(pat),
+                )
+            )
+        people = list(session.scalars(stmt).all())
+        person_ids = [p.id for p in people]
+
+        channels_map: dict[str, list[PersonChannel]] = {pid: [] for pid in person_ids}
+        occasions_map: dict[str, list[OccasionDate]] = {pid: [] for pid in person_ids}
+        if person_ids:
+            for ch in session.scalars(
+                select(PersonChannel)
+                .where(PersonChannel.person_id.in_(person_ids))
+                .order_by(PersonChannel.is_primary.desc(), PersonChannel.created_at.asc(), PersonChannel.id.asc())
+            ).all():
+                channels_map.setdefault(ch.person_id, []).append(ch)
+            for occ in session.scalars(
+                select(OccasionDate)
+                .where(OccasionDate.person_id.in_(person_ids))
+                .order_by(OccasionDate.month.asc(), OccasionDate.day.asc(), OccasionDate.id.asc())
+            ).all():
+                occasions_map.setdefault(occ.person_id, []).append(occ)
+
+        return {
+            "people": [
+                _serialize_person(
+                    p,
+                    channels=channels_map.get(p.id, []),
+                    occasions=occasions_map.get(p.id, []),
+                )
+                for p in people
+            ]
+        }
+
+    @app.post("/api/people", status_code=201)
+    def api_create_person(
+        payload: PersonCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        if payload.household_id:
+            hh = session.scalars(
+                select(Household).where(Household.id == payload.household_id)
+            ).first()
+            if hh is None:
+                raise HTTPException(status_code=404, detail="Household not found in workspace.")
+
+        now = utc_now()
+        person = Person(
+            workspace_id=session.workspace_id,
+            household_id=payload.household_id,
+            name=payload.name.strip(),
+            salutation_name=payload.salutation_name.strip(),
+            circle=payload.circle.strip(),
+            history=payload.history,
+            private_notes=payload.private_notes,
+            private_notes_url=payload.private_notes_url,
+            followup_plan=payload.followup_plan,
+            geography=payload.geography.strip(),
+            affiliation=payload.affiliation.strip(),
+            position=payload.position.strip(),
+            address_source=payload.address_source.strip(),
+            address_source_url=payload.address_source_url.strip(),
+            evidence=payload.evidence,
+            evidence_url=payload.evidence_url.strip(),
+            connected_date=payload.connected_date.strip(),
+            latest_sample=payload.latest_sample.strip(),
+            keep_in_touch_days=payload.keep_in_touch_days,
+            last_contacted_at=_as_utc(payload.last_contacted_at),
+            extra_links_json=json.dumps(payload.extra_links, sort_keys=True, ensure_ascii=False),
+            extra_comments_json=json.dumps(payload.extra_comments, sort_keys=True, ensure_ascii=False),
+            sort_order=payload.sort_order,
+            is_placeholder=payload.is_placeholder,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(person)
+        session.flush()
+
+        created_channels: list[PersonChannel] = []
+        for ch_in in payload.channels:
+            ch = PersonChannel(
+                workspace_id=session.workspace_id,
+                person_id=person.id,
+                channel_type=ch_in.channel_type.strip(),
+                label=ch_in.label.strip(),
+                value=ch_in.value.strip(),
+                is_primary=ch_in.is_primary,
+                verified=ch_in.verified,
+                source=ch_in.source.strip(),
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(ch)
+            created_channels.append(ch)
+
+        created_occasions: list[OccasionDate] = []
+        for occ_in in payload.occasions:
+            if occ_in.occasion_type not in VALID_OCCASION_TYPES:
+                raise HTTPException(status_code=422, detail=f"Invalid occasion_type: {occ_in.occasion_type!r}")
+            if occ_in.recurrence not in VALID_RECURRENCES:
+                raise HTTPException(status_code=422, detail=f"Invalid recurrence: {occ_in.recurrence!r}")
+            year, month, day = occ_in.year, occ_in.month, occ_in.day
+            if month is None and day is None and occ_in.raw_date:
+                year, month, day = xlsx_io._parse_date_parts(occ_in.raw_date)
+            occ = OccasionDate(
+                workspace_id=session.workspace_id,
+                person_id=person.id,
+                occasion_type=occ_in.occasion_type,
+                label=occ_in.label.strip(),
+                raw_date=occ_in.raw_date.strip(),
+                month=month,
+                day=day,
+                year=year,
+                recurrence=occ_in.recurrence,
+                notes=occ_in.notes,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(occ)
+            created_occasions.append(occ)
+
+        _handle_db_commit(session)
+        return {
+            "person": _serialize_person(
+                person,
+                channels=created_channels,
+                occasions=created_occasions,
+            )
+        }
+
+    @app.get("/api/people/{person_id}")
+    def api_get_person(
+        person_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        person = session.scalars(select(Person).where(Person.id == person_id)).first()
+        if person is None:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        channels = list(
+            session.scalars(
+                select(PersonChannel)
+                .where(PersonChannel.person_id == person.id)
+                .order_by(PersonChannel.is_primary.desc(), PersonChannel.created_at.asc())
+            ).all()
+        )
+        occasions = list(
+            session.scalars(
+                select(OccasionDate)
+                .where(OccasionDate.person_id == person.id)
+                .order_by(OccasionDate.month.asc(), OccasionDate.day.asc())
+            ).all()
+        )
+        return {
+            "person": _serialize_person(person, channels=channels, occasions=occasions),
+        }
+
+    def _update_person_impl(
+        person_id: str,
+        payload: PersonUpdate,
+        session: WorkspaceScopedSession,
+    ) -> dict[str, Any]:
+        person = session.scalars(select(Person).where(Person.id == person_id)).first()
+        if person is None:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        if "household_id" in updates and updates["household_id"] is not None:
+            hh = session.scalars(
+                select(Household).where(Household.id == updates["household_id"])
+            ).first()
+            if hh is None:
+                raise HTTPException(status_code=404, detail="Household not found in workspace.")
+        for field_name, val in updates.items():
+            if field_name == "extra_links":
+                person.extra_links_json = json.dumps(val or {}, sort_keys=True, ensure_ascii=False)
+            elif field_name == "extra_comments":
+                person.extra_comments_json = json.dumps(val or {}, sort_keys=True, ensure_ascii=False)
+            elif field_name == "last_contacted_at":
+                person.last_contacted_at = _as_utc(val)
+            else:
+                setattr(person, field_name, val)
+        person.updated_at = utc_now()
+        _handle_db_commit(session)
+        channels = list(
+            session.scalars(
+                select(PersonChannel).where(PersonChannel.person_id == person.id)
+            ).all()
+        )
+        occasions = list(
+            session.scalars(
+                select(OccasionDate).where(OccasionDate.person_id == person.id)
+            ).all()
+        )
+        return {"person": _serialize_person(person, channels=channels, occasions=occasions)}
+
+    @app.patch("/api/people/{person_id}")
+    def api_patch_person(
+        person_id: str,
+        payload: PersonUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        return _update_person_impl(person_id, payload, session)
+
+    @app.put("/api/people/{person_id}")
+    def api_put_person(
+        person_id: str,
+        payload: PersonUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        return _update_person_impl(person_id, payload, session)
+
+    @app.delete("/api/people/{person_id}")
+    def api_delete_person(
+        person_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        person = session.scalars(select(Person).where(Person.id == person_id)).first()
+        if person is None:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        session.execute(delete(PersonChannel).where(PersonChannel.person_id == person.id))
+        session.execute(delete(OccasionDate).where(OccasionDate.person_id == person.id))
+        session.delete(person)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": person_id}
+
+    # Person channels
+    @app.get("/api/people/{person_id}/channels")
+    def api_list_person_channels(
+        person_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        person = session.scalars(select(Person).where(Person.id == person_id)).first()
+        if person is None:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        channels = list(
+            session.scalars(
+                select(PersonChannel)
+                .where(PersonChannel.person_id == person.id)
+                .order_by(PersonChannel.is_primary.desc(), PersonChannel.created_at.asc())
+            ).all()
+        )
+        return {"channels": [_serialize_channel(c) for c in channels]}
+
+    @app.post("/api/people/{person_id}/channels", status_code=201)
+    def api_create_person_channel(
+        person_id: str,
+        payload: ChannelInput,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        person = session.scalars(select(Person).where(Person.id == person_id)).first()
+        if person is None:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        ctype = payload.channel_type.strip()
+        now = utc_now()
+        if payload.is_primary:
+            for existing in session.scalars(
+                select(PersonChannel).where(
+                    PersonChannel.person_id == person.id,
+                    PersonChannel.channel_type == ctype,
+                    PersonChannel.is_primary.is_(True),
+                )
+            ).all():
+                existing.is_primary = False
+                existing.updated_at = now
+        ch = PersonChannel(
+            workspace_id=session.workspace_id,
+            person_id=person.id,
+            channel_type=ctype,
+            label=payload.label.strip(),
+            value=payload.value.strip(),
+            is_primary=payload.is_primary,
+            verified=payload.verified,
+            source=payload.source.strip(),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(ch)
+        _handle_db_commit(session)
+        return {"channel": _serialize_channel(ch)}
+
+    @app.patch("/api/person-channels/{channel_id}")
+    @app.patch("/api/people/{person_id}/channels/{channel_id}")
+    def api_update_person_channel(
+        channel_id: str,
+        payload: ChannelUpdate,
+        person_id: str | None = None,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(PersonChannel).where(PersonChannel.id == channel_id)
+        if person_id is not None:
+            stmt = stmt.where(PersonChannel.person_id == person_id)
+        ch = session.scalars(stmt).first()
+        if ch is None:
+            raise HTTPException(status_code=404, detail="Person channel not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        now = utc_now()
+        target_type = str(updates.get("channel_type") or ch.channel_type).strip()
+        if updates.get("is_primary") is True:
+            for other in session.scalars(
+                select(PersonChannel).where(
+                    PersonChannel.person_id == ch.person_id,
+                    PersonChannel.channel_type == target_type,
+                    PersonChannel.id != ch.id,
+                    PersonChannel.is_primary.is_(True),
+                )
+            ).all():
+                other.is_primary = False
+                other.updated_at = now
+        for field_name, val in updates.items():
+            setattr(ch, field_name, val.strip() if isinstance(val, str) else val)
+        ch.updated_at = now
+        _handle_db_commit(session)
+        return {"channel": _serialize_channel(ch)}
+
+    @app.delete("/api/person-channels/{channel_id}")
+    @app.delete("/api/people/{person_id}/channels/{channel_id}")
+    def api_delete_person_channel(
+        channel_id: str,
+        person_id: str | None = None,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(PersonChannel).where(PersonChannel.id == channel_id)
+        if person_id is not None:
+            stmt = stmt.where(PersonChannel.person_id == person_id)
+        ch = session.scalars(stmt).first()
+        if ch is None:
+            raise HTTPException(status_code=404, detail="Person channel not found.")
+        session.delete(ch)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": channel_id}
+
+    # -----------------------------------------------------------------------
+    # Directory entries (search and promote into people)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/directory")
+    def api_list_directory(
+        q: str = "",
+        unpromoted_only: bool = False,
+        limit: int = Query(default=200, ge=1, le=2000),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(DirectoryEntry).order_by(DirectoryEntry.name.asc(), DirectoryEntry.id.asc())
+        if unpromoted_only:
+            stmt = stmt.where(DirectoryEntry.promoted_person_id.is_(None))
+        if q.strip():
+            pat = f"%{q.strip()}%"
+            stmt = stmt.where(
+                or_(
+                    DirectoryEntry.name.ilike(pat),
+                    DirectoryEntry.organization.ilike(pat),
+                    DirectoryEntry.role_at_export.ilike(pat),
+                    DirectoryEntry.export_email.ilike(pat),
+                )
+            )
+        entries = list(session.scalars(stmt.limit(limit)).all())
+        return {"entries": [_serialize_directory_entry(e) for e in entries]}
+
+    @app.post("/api/directory", status_code=201)
+    def api_create_directory_entry(
+        payload: DirectoryEntryCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        now = utc_now()
+        entry = DirectoryEntry(
+            workspace_id=session.workspace_id,
+            name=payload.name.strip(),
+            status_at_import=payload.status_at_import.strip(),
+            organization=payload.organization.strip(),
+            role_at_export=payload.role_at_export.strip(),
+            connected_date=payload.connected_date.strip(),
+            messages_out_in=payload.messages_out_in.strip(),
+            endorsements=payload.endorsements.strip(),
+            linkedin_url=payload.linkedin_url.strip(),
+            export_email=payload.export_email.strip(),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(entry)
+        _handle_db_commit(session)
+        return {"entry": _serialize_directory_entry(entry)}
+
+    @app.get("/api/directory/{entry_id}")
+    def api_get_directory_entry(
+        entry_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        entry = session.scalars(select(DirectoryEntry).where(DirectoryEntry.id == entry_id)).first()
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Directory entry not found.")
+        return {"entry": _serialize_directory_entry(entry)}
+
+    @app.post("/api/directory/{entry_id}/promote")
+    def api_promote_directory_entry(
+        entry_id: str,
+        payload: DirectoryPromoteInput | None = None,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        entry = session.scalars(select(DirectoryEntry).where(DirectoryEntry.id == entry_id)).first()
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Directory entry not found.")
+        opts = payload or DirectoryPromoteInput()
+
+        if entry.promoted_person_id:
+            existing = session.scalars(
+                select(Person).where(Person.id == entry.promoted_person_id)
+            ).first()
+            if existing is not None:
+                channels = list(
+                    session.scalars(
+                        select(PersonChannel).where(PersonChannel.person_id == existing.id)
+                    ).all()
+                )
+                return {
+                    "already_promoted": True,
+                    "entry": _serialize_directory_entry(entry),
+                    "person": _serialize_person(existing, channels=channels),
+                }
+
+        now = utc_now()
+        salutation = opts.salutation_name.strip() or entry.name.split()[0]
+        person = Person(
+            workspace_id=session.workspace_id,
+            name=entry.name,
+            salutation_name=salutation,
+            circle=opts.circle.strip(),
+            affiliation=entry.organization,
+            position=entry.role_at_export,
+            connected_date=entry.connected_date,
+            extra_links_json=entry.extra_links_json,
+            extra_comments_json=entry.extra_comments_json,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(person)
+        session.flush()
+
+        channels: list[PersonChannel] = []
+        if entry.export_email.strip():
+            ch_email = PersonChannel(
+                workspace_id=session.workspace_id,
+                person_id=person.id,
+                channel_type="email",
+                label="primary",
+                value=entry.export_email.strip(),
+                is_primary=True,
+                verified=False,
+                source="directory",
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(ch_email)
+            channels.append(ch_email)
+        if entry.linkedin_url.strip():
+            ch_li = PersonChannel(
+                workspace_id=session.workspace_id,
+                person_id=person.id,
+                channel_type="linkedin",
+                label="linkedin",
+                value=entry.linkedin_url.strip(),
+                is_primary=False,
+                verified=False,
+                source="directory",
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(ch_li)
+            channels.append(ch_li)
+
+        entry.promoted_person_id = person.id
+        entry.updated_at = now
+
+        if opts.campaign_id:
+            camp = session.scalars(
+                select(Campaign).where(Campaign.id == opts.campaign_id)
+            ).first()
+            if camp is None:
+                raise HTTPException(status_code=404, detail="Campaign not found in workspace.")
+            session.add(
+                CampaignItem(
+                    workspace_id=session.workspace_id,
+                    campaign_id=camp.id,
+                    person_id=person.id,
+                    household_id=None,
+                    wave=opts.wave.strip(),
+                    decision="Review",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+        _handle_db_commit(session)
+        return {
+            "already_promoted": False,
+            "entry": _serialize_directory_entry(entry),
+            "person": _serialize_person(person, channels=channels),
+        }
+
+    # -----------------------------------------------------------------------
+    # Households
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/households")
+    def api_list_households(
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        households = list(
+            session.scalars(select(Household).order_by(Household.name.asc(), Household.id.asc())).all()
+        )
+        hh_ids = [h.id for h in households]
+        members_map: dict[str, list[Person]] = {hid: [] for hid in hh_ids}
+        if hh_ids:
+            for member in session.scalars(
+                select(Person)
+                .where(Person.household_id.in_(hh_ids))
+                .order_by(Person.sort_order.asc(), Person.name.asc())
+            ).all():
+                if member.household_id:
+                    members_map.setdefault(member.household_id, []).append(member)
+        return {
+            "households": [_serialize_household(h, members_map.get(h.id, [])) for h in households]
+        }
+
+    @app.post("/api/households", status_code=201)
+    def api_create_household(
+        payload: HouseholdCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        now = utc_now()
+        hh = Household(
+            workspace_id=session.workspace_id,
+            name=payload.name.strip(),
+            salutation_name=payload.salutation_name.strip(),
+            postal_address=payload.postal_address,
+            notes=payload.notes,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(hh)
+        session.flush()
+
+        members: list[Person] = []
+        if payload.member_ids:
+            found = list(
+                session.scalars(select(Person).where(Person.id.in_(payload.member_ids))).all()
+            )
+            if len(found) != len(set(payload.member_ids)):
+                raise HTTPException(status_code=404, detail="One or more member_ids were not found in workspace.")
+            for m in found:
+                m.household_id = hh.id
+                m.updated_at = now
+                members.append(m)
+
+        _handle_db_commit(session)
+        return {"household": _serialize_household(hh, members)}
+
+    @app.get("/api/households/{household_id}")
+    def api_get_household(
+        household_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        hh = session.scalars(select(Household).where(Household.id == household_id)).first()
+        if hh is None:
+            raise HTTPException(status_code=404, detail="Household not found.")
+        members = list(
+            session.scalars(
+                select(Person)
+                .where(Person.household_id == hh.id)
+                .order_by(Person.sort_order.asc(), Person.name.asc())
+            ).all()
+        )
+        return {"household": _serialize_household(hh, members)}
+
+    @app.patch("/api/households/{household_id}")
+    @app.put("/api/households/{household_id}")
+    def api_update_household(
+        household_id: str,
+        payload: HouseholdUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        hh = session.scalars(select(Household).where(Household.id == household_id)).first()
+        if hh is None:
+            raise HTTPException(status_code=404, detail="Household not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        now = utc_now()
+        member_ids = updates.pop("member_ids", None)
+        for field_name, val in updates.items():
+            setattr(hh, field_name, val.strip() if isinstance(val, str) and field_name in ("name", "salutation_name") else val)
+        hh.updated_at = now
+
+        if member_ids is not None:
+            target_set = set(member_ids)
+            current_members = list(
+                session.scalars(select(Person).where(Person.household_id == hh.id)).all()
+            )
+            for cm in current_members:
+                if cm.id not in target_set:
+                    cm.household_id = None
+                    cm.updated_at = now
+            if target_set:
+                new_members = list(
+                    session.scalars(select(Person).where(Person.id.in_(target_set))).all()
+                )
+                if len(new_members) != len(target_set):
+                    raise HTTPException(status_code=404, detail="One or more member_ids were not found in workspace.")
+                for nm in new_members:
+                    nm.household_id = hh.id
+                    nm.updated_at = now
+
+        _handle_db_commit(session)
+        members = list(
+            session.scalars(
+                select(Person)
+                .where(Person.household_id == hh.id)
+                .order_by(Person.sort_order.asc(), Person.name.asc())
+            ).all()
+        )
+        return {"household": _serialize_household(hh, members)}
+
+    @app.delete("/api/households/{household_id}")
+    def api_delete_household(
+        household_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        hh = session.scalars(select(Household).where(Household.id == household_id)).first()
+        if hh is None:
+            raise HTTPException(status_code=404, detail="Household not found.")
+        session.delete(hh)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": household_id}
+
+    # -----------------------------------------------------------------------
+    # Occasion dates and Today/Upcoming
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/occasion-dates")
+    @app.get("/api/people/{person_id}/occasion-dates")
+    def api_list_occasion_dates(
+        person_id: str | None = None,
+        occasion_type: str = "",
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(OccasionDate).order_by(
+            OccasionDate.month.asc(), OccasionDate.day.asc(), OccasionDate.id.asc()
+        )
+        if person_id is not None:
+            stmt = stmt.where(OccasionDate.person_id == person_id)
+        if occasion_type.strip():
+            stmt = stmt.where(OccasionDate.occasion_type == occasion_type.strip())
+        rows = list(session.scalars(stmt).all())
+        return {"occasion_dates": [_serialize_occasion(o) for o in rows]}
+
+    @app.post("/api/occasion-dates", status_code=201)
+    @app.post("/api/people/{person_id}/occasion-dates", status_code=201)
+    def api_create_occasion_date(
+        payload: OccasionInput,
+        person_id: str | None = None,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        resolved_pid = person_id or payload.person_id
+        if not resolved_pid:
+            raise HTTPException(status_code=422, detail="person_id is required.")
+        person = session.scalars(select(Person).where(Person.id == resolved_pid)).first()
+        if person is None:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        if payload.occasion_type not in VALID_OCCASION_TYPES:
+            raise HTTPException(status_code=422, detail=f"Invalid occasion_type: {payload.occasion_type!r}")
+        if payload.recurrence not in VALID_RECURRENCES:
+            raise HTTPException(status_code=422, detail=f"Invalid recurrence: {payload.recurrence!r}")
+        year, month, day = payload.year, payload.month, payload.day
+        if month is None and day is None and payload.raw_date:
+            year, month, day = xlsx_io._parse_date_parts(payload.raw_date)
+        now = utc_now()
+        occ = OccasionDate(
+            workspace_id=session.workspace_id,
+            person_id=person.id,
+            occasion_type=payload.occasion_type,
+            label=payload.label.strip(),
+            raw_date=payload.raw_date.strip(),
+            month=month,
+            day=day,
+            year=year,
+            recurrence=payload.recurrence,
+            notes=payload.notes,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(occ)
+        _handle_db_commit(session)
+        return {"occasion_date": _serialize_occasion(occ)}
+
+    @app.patch("/api/occasion-dates/{occasion_id}")
+    def api_update_occasion_date(
+        occasion_id: str,
+        payload: OccasionUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        occ = session.scalars(select(OccasionDate).where(OccasionDate.id == occasion_id)).first()
+        if occ is None:
+            raise HTTPException(status_code=404, detail="Occasion date not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        if "occasion_type" in updates and updates["occasion_type"] not in VALID_OCCASION_TYPES:
+            raise HTTPException(status_code=422, detail="Invalid occasion_type.")
+        if "recurrence" in updates and updates["recurrence"] not in VALID_RECURRENCES:
+            raise HTTPException(status_code=422, detail="Invalid recurrence.")
+        for field_name, val in updates.items():
+            setattr(occ, field_name, val)
+        occ.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {"occasion_date": _serialize_occasion(occ)}
+
+    @app.delete("/api/occasion-dates/{occasion_id}")
+    def api_delete_occasion_date(
+        occasion_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        occ = session.scalars(select(OccasionDate).where(OccasionDate.id == occasion_id)).first()
+        if occ is None:
+            raise HTTPException(status_code=404, detail="Occasion date not found.")
+        session.delete(occ)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": occasion_id}
+
+    @app.get("/api/today-upcoming")
+    def api_today_upcoming(
+        days: int = Query(default=30, ge=0, le=366),
+        as_of: str | None = None,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        if as_of:
+            try:
+                as_of_date = date.fromisoformat(as_of.strip())
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid as_of date: {as_of!r}") from exc
+        else:
+            as_of_date = utc_now().date()
+
+        people = list(session.scalars(select(Person)).all())
+        people_by_id = {p.id: p for p in people}
+        occasions = list(session.scalars(select(OccasionDate)).all())
+
+        upcoming_occasions: list[dict[str, Any]] = []
+        for occ in occasions:
+            next_dt = _next_occurrence_date(occ, as_of_date)
+            if next_dt is None:
+                continue
+            delta = (next_dt - as_of_date).days
+            if 0 <= delta <= days:
+                person = people_by_id.get(occ.person_id)
+                upcoming_occasions.append(
+                    {
+                        "id": occ.id,
+                        "person_id": occ.person_id,
+                        "person_name": person.name if person is not None else "",
+                        "occasion_type": occ.occasion_type,
+                        "label": occ.label or occ.occasion_type.replace("_", " ").title(),
+                        "next_date": next_dt.isoformat(),
+                        "days_until": delta,
+                        "is_today": delta == 0,
+                        "recurrence": occ.recurrence,
+                        "notes": occ.notes,
+                    }
+                )
+        upcoming_occasions.sort(
+            key=lambda item: (item["days_until"], item["person_name"].lower(), item["id"])
+        )
+
+        overdue_contacts: list[dict[str, Any]] = []
+        for person in people:
+            cadence = person.keep_in_touch_days
+            if cadence is None or cadence <= 0:
+                continue
+            if person.last_contacted_at is None:
+                overdue_contacts.append(
+                    {
+                        "person_id": person.id,
+                        "person_name": person.name,
+                        "circle": person.circle,
+                        "keep_in_touch_days": cadence,
+                        "last_contacted_at": None,
+                        "days_since_contact": None,
+                        "days_overdue": cadence,
+                    }
+                )
+                continue
+            last_date = _as_utc(person.last_contacted_at).date()  # type: ignore[union-attr]
+            elapsed = (as_of_date - last_date).days
+            if elapsed >= cadence:
+                overdue_contacts.append(
+                    {
+                        "person_id": person.id,
+                        "person_name": person.name,
+                        "circle": person.circle,
+                        "keep_in_touch_days": cadence,
+                        "last_contacted_at": _iso_dt(person.last_contacted_at),
+                        "days_since_contact": elapsed,
+                        "days_overdue": elapsed - cadence,
+                    }
+                )
+
+        overdue_contacts.sort(
+            key=lambda item: (
+                0 if item["last_contacted_at"] is None else 1,
+                -(item["days_overdue"] or 0),
+                item["person_name"].lower(),
+            )
+        )
+
+        return {
+            "as_of": as_of_date.isoformat(),
+            "lookahead_days": days,
+            "today": [item for item in upcoming_occasions if item["is_today"]],
+            "upcoming_occasions": upcoming_occasions,
+            "overdue_contacts": overdue_contacts,
+        }
+
+    # -----------------------------------------------------------------------
+    # Campaigns and CampaignItems
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/campaigns")
+    def api_list_campaigns(
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        campaigns = list(
+            session.scalars(select(Campaign).order_by(Campaign.created_at.desc(), Campaign.id.asc())).all()
+        )
+        items = list(session.scalars(select(CampaignItem)).all())
+        counts_map: dict[str, dict[str, int]] = {c.id: {} for c in campaigns}
+        for item in items:
+            bucket = counts_map.setdefault(item.campaign_id, {})
+            bucket[item.decision] = bucket.get(item.decision, 0) + 1
+        return {
+            "campaigns": [_serialize_campaign(c, counts_map.get(c.id, {})) for c in campaigns]
+        }
+
+    @app.post("/api/campaigns", status_code=201)
+    def api_create_campaign(
+        payload: CampaignCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        now = utc_now()
+        camp = Campaign(
+            workspace_id=session.workspace_id,
+            name=payload.name.strip(),
+            occasion_type=payload.occasion_type.strip(),
+            description=payload.description,
+            status=payload.status.strip(),
+            default_template=payload.default_template.strip(),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(camp)
+        _handle_db_commit(session)
+        return {"campaign": _serialize_campaign(camp, {})}
+
+    @app.get("/api/campaigns/{campaign_id}")
+    def api_get_campaign(
+        campaign_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        camp = session.scalars(select(Campaign).where(Campaign.id == campaign_id)).first()
+        if camp is None:
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+        items = list(
+            session.scalars(
+                select(CampaignItem)
+                .where(CampaignItem.campaign_id == camp.id)
+                .order_by(CampaignItem.sort_order.asc(), CampaignItem.id.asc())
+            ).all()
+        )
+        counts: dict[str, int] = {}
+        for item in items:
+            counts[item.decision] = counts.get(item.decision, 0) + 1
+        return {
+            "campaign": _serialize_campaign(camp, counts),
+            "items": [_serialize_campaign_item(i) for i in items],
+        }
+
+    @app.patch("/api/campaigns/{campaign_id}")
+    def api_update_campaign(
+        campaign_id: str,
+        payload: CampaignUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        camp = session.scalars(select(Campaign).where(Campaign.id == campaign_id)).first()
+        if camp is None:
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+        for field_name, val in payload.model_dump(exclude_unset=True).items():
+            setattr(camp, field_name, val.strip() if isinstance(val, str) and field_name != "description" else val)
+        camp.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {"campaign": _serialize_campaign(camp)}
+
+    @app.delete("/api/campaigns/{campaign_id}")
+    def api_delete_campaign(
+        campaign_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        camp = session.scalars(select(Campaign).where(Campaign.id == campaign_id)).first()
+        if camp is None:
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+        session.delete(camp)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": campaign_id}
+
+    @app.get("/api/campaigns/{campaign_id}/items")
+    def api_list_campaign_items(
+        campaign_id: str,
+        decision: str = "",
+        wave: str = "",
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        camp = session.scalars(select(Campaign).where(Campaign.id == campaign_id)).first()
+        if camp is None:
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+        stmt = (
+            select(CampaignItem)
+            .where(CampaignItem.campaign_id == camp.id)
+            .order_by(CampaignItem.sort_order.asc(), CampaignItem.id.asc())
+        )
+        if decision.strip():
+            stmt = stmt.where(CampaignItem.decision == decision.strip())
+        if wave.strip():
+            stmt = stmt.where(CampaignItem.wave == wave.strip())
+        items = list(session.scalars(stmt).all())
+        return {"items": [_serialize_campaign_item(i) for i in items]}
+
+    @app.post("/api/campaigns/{campaign_id}/items", status_code=201)
+    def api_create_campaign_item(
+        campaign_id: str,
+        payload: CampaignItemCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        camp = session.scalars(select(Campaign).where(Campaign.id == campaign_id)).first()
+        if camp is None:
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+        _validate_xor_target(payload.person_id, payload.household_id)
+        if payload.decision not in VALID_DECISIONS:
+            raise HTTPException(status_code=422, detail=f"Invalid decision: {payload.decision!r}")
+        if payload.person_id:
+            if session.scalars(select(Person).where(Person.id == payload.person_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Person not found in workspace.")
+        if payload.household_id:
+            if session.scalars(select(Household).where(Household.id == payload.household_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Household not found in workspace.")
+
+        now = utc_now()
+        item = CampaignItem(
+            workspace_id=session.workspace_id,
+            campaign_id=camp.id,
+            person_id=payload.person_id,
+            household_id=payload.household_id,
+            wave=payload.wave.strip(),
+            decision=payload.decision,
+            note_idea=payload.note_idea,
+            note_idea_comment=payload.note_idea_comment,
+            approved_detail=payload.approved_detail,
+            sent_on=payload.sent_on.strip(),
+            sort_order=payload.sort_order,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(item)
+        _handle_db_commit(session)
+        return {"item": _serialize_campaign_item(item)}
+
+    @app.patch("/api/campaign-items/{item_id}")
+    def api_update_campaign_item(
+        item_id: str,
+        payload: CampaignItemUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        item = session.scalars(select(CampaignItem).where(CampaignItem.id == item_id)).first()
+        if item is None:
+            raise HTTPException(status_code=404, detail="Campaign item not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        new_person_id = updates.get("person_id", item.person_id)
+        new_household_id = updates.get("household_id", item.household_id)
+        _validate_xor_target(new_person_id, new_household_id)
+        if "decision" in updates and updates["decision"] not in VALID_DECISIONS:
+            raise HTTPException(status_code=422, detail=f"Invalid decision: {updates['decision']!r}")
+        for field_name, val in updates.items():
+            setattr(item, field_name, val)
+        item.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {"item": _serialize_campaign_item(item)}
+
+    @app.delete("/api/campaign-items/{item_id}")
+    def api_delete_campaign_item(
+        item_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        item = session.scalars(select(CampaignItem).where(CampaignItem.id == item_id)).first()
+        if item is None:
+            raise HTTPException(status_code=404, detail="Campaign item not found.")
+        session.delete(item)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": item_id}
+
+    # -----------------------------------------------------------------------
+    # CardDrafts (ad-hoc with campaign_item_id=NULL and campaign-linked)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/drafts")
+    def api_list_drafts(
+        campaign_item_id: str | None = None,
+        person_id: str | None = None,
+        household_id: str | None = None,
+        ad_hoc_only: bool = False,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(CardDraft).order_by(CardDraft.updated_at.desc(), CardDraft.id.asc())
+        if ad_hoc_only:
+            stmt = stmt.where(CardDraft.campaign_item_id.is_(None))
+        elif campaign_item_id:
+            stmt = stmt.where(CardDraft.campaign_item_id == campaign_item_id)
+        if person_id:
+            stmt = stmt.where(CardDraft.person_id == person_id)
+        if household_id:
+            stmt = stmt.where(CardDraft.household_id == household_id)
+        rows = list(session.scalars(stmt).all())
+        return {"drafts": [_serialize_draft(d) for d in rows]}
+
+    @app.post("/api/drafts", status_code=201)
+    def api_create_draft(
+        payload: CardDraftCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        _validate_xor_target(payload.person_id, payload.household_id)
+        if payload.person_id:
+            if session.scalars(select(Person).where(Person.id == payload.person_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Person not found in workspace.")
+        if payload.household_id:
+            if session.scalars(select(Household).where(Household.id == payload.household_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Household not found in workspace.")
+
+        if payload.to_addrs is None:
+            to_addrs = _default_to_addrs_for_target(
+                session,
+                person_id=payload.person_id,
+                household_id=payload.household_id,
+            )
+        else:
+            to_addrs = [str(a).strip() for a in payload.to_addrs if str(a).strip()]
+
+        now = utc_now()
+        draft = CardDraft(
+            workspace_id=session.workspace_id,
+            slug=payload.slug.strip(),
+            campaign_item_id=payload.campaign_item_id,
+            person_id=payload.person_id,
+            household_id=payload.household_id,
+            signer_group_id=payload.signer_group_id,
+            photo_media_asset_id=payload.photo_media_asset_id,
+            photo_layout=payload.photo_layout,
+            photo_caption=payload.photo_caption,
+            occasion_type=payload.occasion_type.strip() or "holiday",
+            template=payload.template.strip() or "holiday-classic",
+            to_addrs_json=json.dumps(to_addrs, ensure_ascii=False),
+            subject=payload.subject,
+            title=payload.title,
+            subtitle=payload.subtitle,
+            salutation=payload.salutation,
+            paragraphs_json=json.dumps(payload.paragraphs, ensure_ascii=False),
+            closing=payload.closing,
+            include_signature_image=payload.include_signature_image,
+            footer_style=payload.footer_style,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(draft)
+        _handle_db_commit(session)
+        return {"draft": _serialize_draft(draft)}
+
+    @app.get("/api/drafts/{draft_id}")
+    def api_get_draft(
+        draft_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        draft = session.scalars(select(CardDraft).where(CardDraft.id == draft_id)).first()
+        if draft is None:
+            raise HTTPException(status_code=404, detail="Card draft not found.")
+        return {"draft": _serialize_draft(draft)}
+
+    @app.patch("/api/drafts/{draft_id}")
+    @app.put("/api/drafts/{draft_id}")
+    def api_update_draft(
+        draft_id: str,
+        payload: CardDraftUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        draft = session.scalars(select(CardDraft).where(CardDraft.id == draft_id)).first()
+        if draft is None:
+            raise HTTPException(status_code=404, detail="Card draft not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        new_person_id = updates.get("person_id", draft.person_id)
+        new_household_id = updates.get("household_id", draft.household_id)
+        _validate_xor_target(new_person_id, new_household_id)
+
+        for field_name, val in updates.items():
+            if field_name == "to_addrs":
+                clean = [str(a).strip() for a in (val or []) if str(a).strip()]
+                draft.to_addrs_json = json.dumps(clean, ensure_ascii=False)
+            elif field_name == "paragraphs":
+                draft.paragraphs_json = json.dumps(list(val or []), ensure_ascii=False)
+            else:
+                setattr(draft, field_name, val)
+        draft.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {"draft": _serialize_draft(draft)}
+
+    @app.delete("/api/drafts/{draft_id}")
+    def api_delete_draft(
+        draft_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        draft = session.scalars(select(CardDraft).where(CardDraft.id == draft_id)).first()
+        if draft is None:
+            raise HTTPException(status_code=404, detail="Card draft not found.")
+        session.delete(draft)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": draft_id}
+
+    # -----------------------------------------------------------------------
+    # Interactions & InteractionParticipants
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/interactions")
+    def api_list_interactions(
+        person_id: str | None = None,
+        interaction_type: str = "",
+        limit: int = Query(default=200, ge=1, le=1000),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(Interaction).order_by(Interaction.occurred_at.desc(), Interaction.id.desc())
+        if person_id:
+            stmt = stmt.join(
+                InteractionParticipant,
+                InteractionParticipant.interaction_id == Interaction.id,
+            ).where(InteractionParticipant.person_id == person_id)
+        if interaction_type.strip():
+            stmt = stmt.where(Interaction.interaction_type == interaction_type.strip())
+        interactions = list(session.scalars(stmt.limit(limit)).all())
+
+        inter_ids = [i.id for i in interactions]
+        parts_map: dict[str, list[tuple[InteractionParticipant, Person | None]]] = {
+            iid: [] for iid in inter_ids
+        }
+        if inter_ids:
+            parts = list(
+                session.scalars(
+                    select(InteractionParticipant)
+                    .where(InteractionParticipant.interaction_id.in_(inter_ids))
+                    .order_by(InteractionParticipant.created_at.asc(), InteractionParticipant.id.asc())
+                ).all()
+            )
+            pids = {p.person_id for p in parts}
+            people_by_id = (
+                {p.id: p for p in session.scalars(select(Person).where(Person.id.in_(pids))).all()}
+                if pids
+                else {}
+            )
+            for part in parts:
+                parts_map.setdefault(part.interaction_id, []).append(
+                    (part, people_by_id.get(part.person_id))
+                )
+
+        return {
+            "interactions": [
+                _serialize_interaction(inter, parts_map.get(inter.id, []))
+                for inter in interactions
+            ]
+        }
+
+    @app.post("/api/interactions", status_code=201)
+    def api_create_interaction(
+        payload: InteractionCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        participant_ids: list[str] = []
+        seen: set[str] = set()
+        for pid in payload.participant_person_ids:
+            clean = pid.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                participant_ids.append(clean)
+        for pid in resolve_target_person_ids(
+            session,
+            person_id=payload.person_id,
+            household_id=payload.household_id,
+        ):
+            if pid not in seen:
+                seen.add(pid)
+                participant_ids.append(pid)
+
+        if not participant_ids:
+            raise HTTPException(
+                status_code=422,
+                detail="At least one participant person_id or household_id with members is required.",
+            )
+
+        people = list(session.scalars(select(Person).where(Person.id.in_(participant_ids))).all())
+        people_by_id = {p.id: p for p in people}
+        if len(people_by_id) != len(participant_ids):
+            raise HTTPException(status_code=404, detail="One or more participant people not found in workspace.")
+
+        occurred_at = _as_utc(payload.occurred_at) or utc_now()
+        now = utc_now()
+        inter = Interaction(
+            workspace_id=session.workspace_id,
+            interaction_type=payload.interaction_type.strip(),
+            direction=payload.direction.strip() or "outbound",
+            subject=payload.subject,
+            summary=payload.summary,
+            occurred_at=occurred_at,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(inter)
+        session.flush()
+
+        part_pairs: list[tuple[InteractionParticipant, Person | None]] = []
+        for pid in participant_ids:
+            person = people_by_id[pid]
+            part = InteractionParticipant(
+                workspace_id=session.workspace_id,
+                interaction_id=inter.id,
+                person_id=pid,
+                role="participant",
+                created_at=now,
+            )
+            session.add(part)
+            part_pairs.append((part, person))
+            if person.last_contacted_at is None or occurred_at > _as_utc(person.last_contacted_at):  # type: ignore[operator]
+                person.last_contacted_at = occurred_at
+                person.updated_at = now
+
+        _handle_db_commit(session)
+        return {"interaction": _serialize_interaction(inter, part_pairs)}
+
+    # -----------------------------------------------------------------------
+    # Send, Scheduled Jobs, and Sent Messages
+    # -----------------------------------------------------------------------
+
+    def _prepare_card_email_from_request(
+        session: WorkspaceScopedSession,
+        payload: SendOrScheduleRequest,
+    ) -> tuple[
+        Any,
+        dict[str, Any],
+        str,
+        str,
+        str,
+        list[str],
+        CardDraft | None,
+        str | None,
+        str | None,
+    ]:
+        mode = payload.mode.strip().lower()
+        if mode not in ("live", "test"):
+            raise HTTPException(status_code=422, detail="mode must be 'live' or 'test'.")
+
+        ws = session.scalars(select(Workspace).where(Workspace.id == session.workspace_id)).first()
+        profile = _workspace_profile_dict(ws, cfg_mod.load_profile(paths))
+        location = str(profile.get("location") or "")
+
+        draft: CardDraft | None = None
+        if payload.draft_id:
+            draft = session.scalars(select(CardDraft).where(CardDraft.id == payload.draft_id)).first()
+            if draft is None:
+                raise HTTPException(status_code=404, detail="Card draft not found.")
+
+        person_id = payload.person_id if payload.person_id is not None else (draft.person_id if draft else None)
+        household_id = (
+            payload.household_id
+            if payload.household_id is not None
+            else (draft.household_id if draft else None)
+        )
+
+        if payload.note is not None:
+            raw_note = dict(payload.note)
+        elif draft is not None:
+            raw_note = {
+                "slug": draft.slug,
+                "template": draft.template,
+                "subject": draft.subject,
+                "title": draft.title,
+                "subtitle": draft.subtitle,
+                "salutation": draft.salutation,
+                "paragraphs": _parse_json_list(draft.paragraphs_json),
+                "closing": draft.closing,
+                "include_signature_image": bool(draft.include_signature_image),
+                "footer_style": draft.footer_style,
+            }
+        else:
+            raise HTTPException(status_code=422, detail="Either draft_id or note payload is required.")
+
+        from_email = str(payload.from_email or profile.get("from_email") or "").strip()
+        from_name = str(payload.from_name or profile.get("from_name") or "").strip()
+
+        try:
+            note = mailer.normalize_note(
+                raw_note,
+                validate_slug_strict=False,
+                default_footer=str(profile.get("default_footer") or "personal"),
+            )
+            template = mailer.get_template(
+                note["template"],
+                paths.templates_dir,
+                location=location,
+            )
+            if mode == "test":
+                addr_list = [mailer.validate_email_address(from_email, "from_email")]
+            else:
+                if payload.to_addrs is not None:
+                    addr_list = mailer.parse_email_list(payload.to_addrs, "to")
+                    if not addr_list:
+                        raise ValueError("At least one recipient email address is required.")
+                elif payload.to:
+                    addr_list = mailer.parse_email_list(payload.to, "to")
+                    if not addr_list:
+                        raise ValueError("Recipient email (to) is required for live send.")
+                elif draft is not None:
+                    snap = _parse_json_list(draft.to_addrs_json)
+                    addr_list = mailer.parse_email_list([str(a) for a in snap], "to")
+                    if not addr_list:
+                        raise ValueError("Draft has no recipient email addresses in to_addrs.")
+                else:
+                    raise ValueError("Recipient email address is required for live send.")
+            bcc_addrs = mailer.parse_email_list(payload.bcc, "bcc")
+            formatted_recipients = [mailer.format_recipient_header(a, "to") for a in addr_list]
+            msg = mailer.build_message(
+                note,
+                template,
+                profile,
+                to_addr=formatted_recipients[0],
+                from_email=from_email,
+                from_name=from_name,
+                signature_png=cfg_mod.resolve_signature_png(paths, profile),
+                assets_dir=paths.assets_dir,
+            )
+            if len(formatted_recipients) > 1:
+                del msg["To"]
+                msg["To"] = ", ".join(formatted_recipients)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        return msg, note, template["id"], from_email, from_name, bcc_addrs, draft, person_id, household_id
+
+    @app.post("/api/send")
+    async def api_send_email(
+        payload: SendOrScheduleRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        def _do_send_sync() -> dict[str, Any]:
+            with open_workspace_session(resolved_engine, ctx.workspace_id) as session:
+                (
+                    msg,
+                    note,
+                    template_id,
+                    _from_email,
+                    _from_name,
+                    bcc_addrs,
+                    draft,
+                    person_id,
+                    household_id,
+                ) = _prepare_card_email_from_request(session, payload)
+                is_test = payload.mode.strip().lower() == "test"
+                try:
+                    sent_msg = resolved_mail_transport.send_message(
+                        session,
+                        msg,
+                        bcc_addrs=bcc_addrs,
+                        credential_id=payload.credential_id,
+                        card_draft_id=draft.id if draft is not None else None,
+                        person_id=person_id,
+                        household_id=household_id,
+                        slug=note.get("slug", ""),
+                        template=template_id,
+                        is_test=is_test,
+                        commit=False,
+                    )
+                except MailTransportError as exc:
+                    raise HTTPException(status_code=502, detail=redact_job_error(str(exc))) from None
+
+                interaction = None
+                part_pairs: list[tuple[InteractionParticipant, Person | None]] = []
+                if not is_test:
+                    interaction = record_sent_email_interaction(session, sent_msg)
+                    if interaction is not None:
+                        parts = list(
+                            session.scalars(
+                                select(InteractionParticipant).where(
+                                    InteractionParticipant.interaction_id == interaction.id
+                                )
+                            ).all()
+                        )
+                        pids = [p.person_id for p in parts]
+                        people_by_id = (
+                            {
+                                p.id: p
+                                for p in session.scalars(select(Person).where(Person.id.in_(pids))).all()
+                            }
+                            if pids
+                            else {}
+                        )
+                        part_pairs = [(p, people_by_id.get(p.person_id)) for p in parts]
+                    if draft is not None and draft.campaign_item_id:
+                        ci = session.scalars(
+                            select(CampaignItem).where(CampaignItem.id == draft.campaign_item_id)
+                        ).first()
+                        if ci is not None:
+                            ci.decision = "Sent"
+                            ci.sent_on = (_as_utc(sent_msg.sent_at) or utc_now()).date().isoformat()
+                _handle_db_commit(session)
+                return {
+                    "ok": True,
+                    "sent_message": _serialize_sent_message(sent_msg),
+                    "interaction": _serialize_interaction(interaction, part_pairs)
+                    if interaction is not None
+                    else None,
+                }
+
+        return await asyncio.to_thread(_do_send_sync)
+
+    @app.get("/api/scheduled-jobs")
+    @app.get("/api/scheduled")
+    def api_list_scheduled_jobs(
+        status: str = "",
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(ScheduledJob).order_by(ScheduledJob.send_at.asc(), ScheduledJob.id.asc())
+        if status.strip():
+            stmt = stmt.where(ScheduledJob.status == status.strip())
+        jobs = list(session.scalars(stmt).all())
+        return {"jobs": [_serialize_scheduled_job(j) for j in jobs]}
+
+    @app.post("/api/scheduled-jobs", status_code=201)
+    @app.post("/api/scheduled", status_code=201)
+    def api_create_scheduled_job(
+        payload: SendOrScheduleRequest,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        if not payload.send_at or not payload.send_at.strip():
+            raise HTTPException(status_code=422, detail="send_at ISO-8601 timestamp is required.")
+        try:
+            send_at_dt = mailer.parse_iso_utc(payload.send_at)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        (
+            msg,
+            note,
+            template_id,
+            from_email,
+            from_name,
+            bcc_addrs,
+            draft,
+            person_id,
+            household_id,
+        ) = _prepare_card_email_from_request(session, payload)
+        is_test = payload.mode.strip().lower() == "test"
+
+        job_id = new_id()
+        blob_key = resolved_media_store.put_blob(
+            session.workspace_id,
+            f"scheduled/{job_id}.eml",
+            msg.as_bytes(),
+            content_type="message/rfc822",
+        )
+        now = utc_now()
+        job = ScheduledJob(
+            id=job_id,
+            workspace_id=session.workspace_id,
+            card_draft_id=draft.id if draft is not None else None,
+            person_id=person_id,
+            household_id=household_id,
+            slug=note.get("slug", ""),
+            status="scheduled",
+            send_at=send_at_dt,
+            template=template_id,
+            from_email=from_email,
+            from_name=from_name,
+            to_addr=str(msg.get("To", "")),
+            bcc_json=json.dumps(bcc_addrs, ensure_ascii=False),
+            subject=str(msg.get("Subject", "")),
+            is_test=is_test,
+            eml_blob_key=blob_key,
+            note_json=json.dumps(note, ensure_ascii=False),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        if not is_test and draft is not None and draft.campaign_item_id:
+            ci = session.scalars(
+                select(CampaignItem).where(CampaignItem.id == draft.campaign_item_id)
+            ).first()
+            if ci is not None:
+                ci.decision = "Scheduled"
+                ci.updated_at = now
+        _handle_db_commit(session)
+        return {"ok": True, "job": _serialize_scheduled_job(job)}
+
+    @app.get("/api/scheduled-jobs/{job_id}")
+    def api_get_scheduled_job(
+        job_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        job = session.scalars(select(ScheduledJob).where(ScheduledJob.id == job_id)).first()
+        if job is None:
+            raise HTTPException(status_code=404, detail="Scheduled job not found.")
+        return {"job": _serialize_scheduled_job(job)}
+
+    @app.post("/api/scheduled-jobs/{job_id}/cancel")
+    @app.post("/api/scheduled/{job_id}/cancel")
+    def api_cancel_scheduled_job(
+        job_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        job = session.scalars(select(ScheduledJob).where(ScheduledJob.id == job_id)).first()
+        if job is None:
+            raise HTTPException(status_code=404, detail="Scheduled job not found.")
+        if job.status != "scheduled":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot cancel scheduled job in status {job.status!r}.",
+            )
+        now = utc_now()
+        job.status = "cancelled"
+        job.cancelled_at = now
+        job.updated_at = now
+        _handle_db_commit(session)
+        return {"ok": True, "job": _serialize_scheduled_job(job)}
+
+    @app.get("/api/sent-messages")
+    @app.get("/api/history")
+    def api_list_sent_messages(
+        person_id: str | None = None,
+        household_id: str | None = None,
+        limit: int = Query(default=200, ge=1, le=1000),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(SentMessage).order_by(SentMessage.sent_at.desc(), SentMessage.id.desc())
+        if person_id:
+            stmt = stmt.where(SentMessage.person_id == person_id)
+        if household_id:
+            stmt = stmt.where(SentMessage.household_id == household_id)
+        rows = list(session.scalars(stmt.limit(limit)).all())
+        return {"sent_messages": [_serialize_sent_message(r) for r in rows]}
+
+    @app.get("/api/sent-messages/{message_id}")
+    def api_get_sent_message(
+        message_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        row = session.scalars(select(SentMessage).where(SentMessage.id == message_id)).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Sent message not found.")
+        return {"sent_message": _serialize_sent_message(row)}
+
+    @app.delete("/api/sent-messages/{message_id}")
+    def api_delete_sent_message(
+        message_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        row = session.scalars(select(SentMessage).where(SentMessage.id == message_id)).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Sent message not found.")
+        session.delete(row)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": message_id}
+
+    # -----------------------------------------------------------------------
+    # .xlsx Import and Export
+    # -----------------------------------------------------------------------
+
+    @app.post("/api/xlsx/import")
+    async def api_import_xlsx(
+        file: UploadFile = File(...),
+        overwrite: bool = Query(default=False),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        filename = (file.filename or "").strip()
+        if filename and not filename.lower().endswith(".xlsx"):
+            raise HTTPException(status_code=400, detail="Only .xlsx workbooks are supported.")
+        raw = await file.read(max_xlsx_bytes + 1)
+        if not raw:
+            raise HTTPException(status_code=400, detail="Uploaded .xlsx file is empty.")
+        if len(raw) > max_xlsx_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded workbook exceeds maximum size of {max_xlsx_bytes} bytes.",
+            )
+        if not raw.startswith(b"PK\x03\x04"):
+            raise HTTPException(status_code=400, detail="Uploaded file is not a valid .xlsx archive.")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_xlsx = Path(td) / "upload.xlsx"
+            tmp_xlsx.write_bytes(raw)
+            try:
+                stats = xlsx_io.import_workspace_workbook(
+                    tmp_xlsx,
+                    session,
+                    overwrite_existing=overwrite,
+                    commit=True,
+                )
+            except Exception as exc:
+                session.rollback()
+                raise HTTPException(status_code=400, detail=f"Failed to import .xlsx: {exc}") from None
+        return {"ok": True, "stats": stats}
+
+    @app.get("/api/xlsx/export")
+    @app.get("/api/export.xlsx")
+    def api_export_xlsx(
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> Response:
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "export.xlsx"
+            xlsx_io.export_workspace_workbook(session, out_file)
+            raw_xlsx = out_file.read_bytes()
+        today = utc_now().strftime("%Y%m%d")
+        return Response(
+            content=raw_xlsx,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="perennote-export-{today}.xlsx"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    # -----------------------------------------------------------------------
+    # Jobs inspection and DB-polled SSE (short-lived session per tick)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/jobs/{job_id}")
+    def api_get_job(
+        job_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        snapshot = _read_job_snapshot(resolved_engine, ctx.workspace_id, job_id)
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return {"job": snapshot}
+
+    @app.get("/api/jobs/{job_id}/events")
+    async def api_job_events_sse(
+        job_id: str,
+        request: Request,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> StreamingResponse:
+        # Short-lived scoped session check before opening the stream (releases DB connection immediately).
+        initial = await asyncio.to_thread(_read_job_snapshot, resolved_engine, ctx.workspace_id, job_id)
+        if initial is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+
+        async def _event_stream() -> AsyncIterator[str]:
+            last_signature: tuple[Any, ...] | None = None
+            snapshot: dict[str, Any] | None = initial
+            while True:
+                if snapshot is None:
+                    break
+                sig = (
+                    snapshot.get("status"),
+                    snapshot.get("updated_at"),
+                    snapshot.get("error"),
+                    snapshot.get("terminal"),
+                )
+                if sig != last_signature:
+                    last_signature = sig
+                    payload_str = json.dumps(snapshot, ensure_ascii=False)
+                    yield f"event: status\ndata: {payload_str}\n\n"
+                if snapshot.get("terminal"):
+                    break
+                if await request.is_disconnected():
+                    break
+                # Session is already closed; zero DB connections are held while sleeping.
+                await asyncio.sleep(poll_interval)
+                if await request.is_disconnected():
+                    break
+                snapshot = await asyncio.to_thread(
+                    _read_job_snapshot,
+                    resolved_engine,
+                    ctx.workspace_id,
+                    job_id,
+                )
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # -----------------------------------------------------------------------
+    # Optional static frontend dist mount (never shadows /api/* 404 responses)
+    # -----------------------------------------------------------------------
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_static_dist(full_path: str) -> Response:
+        clean = full_path.lstrip("/")
+        if clean == "api" or clean.startswith("api/"):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+        index_html = resolved_dist / "index.html"
+        if not index_html.is_file():
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Frontend static bundle not built (perennote/static/dist/index.html missing)."},
+            )
+
+        dist_root = resolved_dist.resolve()
+        if clean:
+            candidate = (dist_root / clean).resolve()
+            try:
+                candidate.relative_to(dist_root)
+            except ValueError:
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+            if candidate.is_file():
+                return FileResponse(candidate)
+
+        return FileResponse(index_html, headers={"Cache-Control": "no-cache"})
+
+    return app
+
+
+def create_app_from_env() -> FastAPI:
+    """ASGI factory entrypoint for ``uvicorn perennote.api:create_app_from_env --factory``."""
+    return create_app()

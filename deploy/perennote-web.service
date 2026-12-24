@@ -1,0 +1,31 @@
+[Unit]
+# Perennote v1.0.0 solo FastAPI ASGI service with embedded single-loop async job runner.
+# The embedded async job runner inside this single-worker uvicorn process replaces
+# deploy/perennote-dispatcher.timer (stop and disable the legacy timer after upgrading).
+Description=Perennote v1.0.0 web application and embedded async job runner (solo mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PERENNOTE_MODE=solo
+Environment=PERENNOTE_DATA_DIR=%h/perennote-data
+Environment=PERENNOTE_UDS_PATH=%t/perennote/perennote.sock
+Environment=PERENNOTE_MASTER_KEY_FILE=%h/.config/perennote/master.key
+WorkingDirectory=%h/perennote
+
+# Create a restricted Unix domain socket directory with no world permissions
+# (0750 allows a shared Apache group while satisfying mode & 0o007 == 0; use 0700 for owner-only).
+RuntimeDirectory=perennote
+RuntimeDirectoryMode=0750
+UMask=0007
+
+# Solo mode requires --workers 1 so a single embedded async job loop owns SQLite writes.
+ExecStart=/usr/bin/python3 -m uvicorn perennote.api:create_app_from_env --factory --uds %t/perennote/perennote.sock --workers 1 --proxy-headers
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

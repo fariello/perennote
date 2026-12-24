@@ -1,0 +1,983 @@
+"""Shared database-backed async job runner, single-loop lock, and error redaction.
+
+Runs over ``background_jobs``, ``generation_jobs``, and ``scheduled_jobs`` with
+an extensible handler registry and a dialect-abstracted claiming seam
+(``SQLiteJobClaimer`` using ``BEGIN IMMEDIATE`` here; PostgreSQL
+``FOR UPDATE SKIP LOCKED`` plugs in cleanly for hosted mode).
+
+Uses ``open_system_session`` strictly for job claiming and startup discovery,
+and executes every claimed job inside a ``WorkspaceScopedSession`` bound to
+that job's ``workspace_id``. Blocking SMTP work runs via ``asyncio.to_thread``
+so the FastAPI event loop stays responsive.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import inspect
+import json
+import os
+import re
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email import policy
+from email.parser import BytesParser
+from email.utils import formatdate
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import Engine, select, update
+
+from .db_session import (
+    SystemSession,
+    WorkspaceScopedSession,
+    open_system_session,
+    open_workspace_session,
+)
+from .mail_transport import (
+    STALE_SENDING_TIMEOUT,
+    MailTransportAdapter,
+    redact_smtp_secrets,
+)
+from .media_store import MediaStoreAdapter
+from .models import (
+    BackgroundJob,
+    CampaignItem,
+    CardDraft,
+    GenerationJob,
+    Interaction,
+    InteractionParticipant,
+    Person,
+    ScheduledJob,
+    SentMessage,
+    utc_now,
+)
+
+MAX_ERROR_LENGTH = 2000
+
+_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Authorization headers (Bearer / Basic / Token)
+    (
+        re.compile(
+            r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s,;\"']+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)\b(basic\s+)[A-Za-z0-9+/=]{8,}"),
+        r"\1[REDACTED]",
+    ),
+    # Embedded credentials in URLs: scheme://user:pass@host
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"),
+        r"\1[REDACTED]:[REDACTED]@",
+    ),
+    # Header or JSON or query key/value secrets
+    (
+        re.compile(
+            r"(?i)(['\"]?(?:x-api-key|api[_-]?key|password|passwd|secret|client[_-]?secret|"
+            r"access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|"
+            r"x-perennote-proxy-secret)['\"]?\s*[:=]\s*['\"]?)([^'\"\s,;\}]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Common provider secret prefixes
+    (
+        re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"),
+        "[REDACTED]",
+    ),
+)
+
+BackgroundJobHandler = Callable[
+    [WorkspaceScopedSession, BackgroundJob],
+    Awaitable[dict[str, Any]] | dict[str, Any],
+]
+GenerationJobHandler = Callable[
+    [WorkspaceScopedSession, GenerationJob],
+    Awaitable[list[dict[str, Any]]] | list[dict[str, Any]],
+]
+
+
+class SingleLoopLockError(RuntimeError):
+    """Raised when a second embedded solo job runner attempts to acquire the active worker lock."""
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def redact_job_error(
+    text: str,
+    *,
+    extra_secrets: Sequence[str] = (),
+    max_length: int = MAX_ERROR_LENGTH,
+) -> str:
+    """Redact credentials, authorization headers, API keys, and tokens from persisted job errors."""
+    if not text:
+        return ""
+    cleaned = redact_smtp_secrets(str(text), extra_secrets=extra_secrets)
+    for pattern, replacement in _REDACTION_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = cleaned.strip()
+    if len(cleaned) > max_length:
+        cleaned = cleaned[: max_length - 3] + "..."
+    return cleaned
+
+
+def validate_solo_worker_count(env: Mapping[str, str] | None = None) -> None:
+    """Refuse multi-worker uvicorn configuration (``WEB_CONCURRENCY`` / ``UVICORN_WORKERS`` > 1) in solo mode."""
+    environ = os.environ if env is None else env
+    mode = (environ.get("PERENNOTE_MODE") or "").strip().lower()
+    if mode != "solo":
+        return
+    for var_name in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        raw = (environ.get(var_name) or "").strip()
+        if not raw:
+            continue
+        try:
+            count = int(raw)
+        except ValueError as exc:
+            raise SingleLoopLockError(f"Invalid {var_name}={raw!r} in solo mode.") from exc
+        if count > 1:
+            raise SingleLoopLockError(
+                f"Solo mode requires a single worker process ({var_name}={count} refused; use --workers 1)."
+            )
+
+
+class SingleLoopLock:
+    """Non-blocking exclusive ``fcntl.flock`` lock enforcing one active solo worker loop per data dir."""
+
+    def __init__(self, lock_path: Path | str) -> None:
+        self.lock_path = Path(lock_path).expanduser().resolve()
+        self._fd: int | None = None
+
+    @property
+    def acquired(self) -> bool:
+        return self._fd is not None
+
+    def acquire(self) -> None:
+        if self._fd is not None:
+            return
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        fd = os.open(str(self.lock_path), flags, 0o600)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise SingleLoopLockError(
+                f"Another Perennote embedded job runner already holds lock {self.lock_path}."
+            ) from exc
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@dataclass(frozen=True)
+class ClaimedJob:
+    """Metadata identifying a single job row atomically claimed for execution."""
+
+    table: str
+    job_id: str
+    workspace_id: str
+    job_type: str
+    timeout_seconds: int
+
+
+class JobClaimer(ABC):
+    """Dialect-abstracted job claiming contract (SQLite ``BEGIN IMMEDIATE`` vs. PG ``SKIP LOCKED``)."""
+
+    @abstractmethod
+    def claim_next_scheduled_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        """Atomically claim the next due ``scheduled_jobs`` row into ``sending``."""
+
+    @abstractmethod
+    def claim_next_generation_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        """Atomically claim the next queued ``generation_jobs`` row into ``running``."""
+
+    @abstractmethod
+    def claim_next_background_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        """Atomically claim the next queued ``background_jobs`` row into ``running``."""
+
+    def claim_next_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        """Claim the next runnable job across scheduled, generation, and background queues."""
+        for fn in (
+            self.claim_next_scheduled_job,
+            self.claim_next_generation_job,
+            self.claim_next_background_job,
+        ):
+            claimed = fn(session, now=now)
+            if claimed is not None:
+                return claimed
+        return None
+
+
+class SQLiteJobClaimer(JobClaimer):
+    """SQLite job claimer acquiring a write lock via ``BEGIN IMMEDIATE`` before claiming."""
+
+    def _begin_immediate(self, session: SystemSession) -> None:
+        conn = session.connection()
+        if conn.dialect.name != "sqlite":
+            return
+        dbapi_conn = conn.connection.dbapi_connection
+        if dbapi_conn is not None and not getattr(dbapi_conn, "in_transaction", False):
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+    def claim_next_scheduled_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        ref_now = _as_utc(now)
+        self._begin_immediate(session)
+        row = session.scalars(
+            select(ScheduledJob)
+            .where(
+                ScheduledJob.status == "scheduled",
+                ScheduledJob.send_at <= ref_now,
+            )
+            .order_by(ScheduledJob.send_at.asc(), ScheduledJob.id.asc())
+            .limit(1)
+        ).first()
+        if row is None:
+            session.rollback()
+            return None
+        res = session.execute(
+            update(ScheduledJob)
+            .where(
+                ScheduledJob.id == row.id,
+                ScheduledJob.workspace_id == row.workspace_id,
+                ScheduledJob.status == "scheduled",
+            )
+            .values(
+                status="sending",
+                sending_started_at=ref_now,
+                updated_at=ref_now,
+            )
+        )
+        if res.rowcount != 1:
+            session.rollback()
+            return None
+        claimed = ClaimedJob(
+            table=ScheduledJob.__tablename__,
+            job_id=row.id,
+            workspace_id=row.workspace_id,
+            job_type="scheduled_email",
+            timeout_seconds=60,
+        )
+        session.commit()
+        return claimed
+
+    def claim_next_generation_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        ref_now = _as_utc(now)
+        self._begin_immediate(session)
+        row = session.scalars(
+            select(GenerationJob)
+            .where(GenerationJob.status == "queued")
+            .order_by(GenerationJob.created_at.asc(), GenerationJob.id.asc())
+            .limit(1)
+        ).first()
+        if row is None:
+            session.rollback()
+            return None
+        res = session.execute(
+            update(GenerationJob)
+            .where(
+                GenerationJob.id == row.id,
+                GenerationJob.workspace_id == row.workspace_id,
+                GenerationJob.status == "queued",
+            )
+            .values(
+                status="running",
+                started_at=ref_now,
+                updated_at=ref_now,
+            )
+        )
+        if res.rowcount != 1:
+            session.rollback()
+            return None
+        claimed = ClaimedJob(
+            table=GenerationJob.__tablename__,
+            job_id=row.id,
+            workspace_id=row.workspace_id,
+            job_type="generation",
+            timeout_seconds=max(1, int(row.timeout_seconds or 60)),
+        )
+        session.commit()
+        return claimed
+
+    def claim_next_background_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        ref_now = _as_utc(now)
+        self._begin_immediate(session)
+        row = session.scalars(
+            select(BackgroundJob)
+            .where(BackgroundJob.status == "queued")
+            .order_by(BackgroundJob.created_at.asc(), BackgroundJob.id.asc())
+            .limit(1)
+        ).first()
+        if row is None:
+            session.rollback()
+            return None
+        res = session.execute(
+            update(BackgroundJob)
+            .where(
+                BackgroundJob.id == row.id,
+                BackgroundJob.workspace_id == row.workspace_id,
+                BackgroundJob.status == "queued",
+            )
+            .values(
+                status="running",
+                started_at=ref_now,
+                updated_at=ref_now,
+            )
+        )
+        if res.rowcount != 1:
+            session.rollback()
+            return None
+        claimed = ClaimedJob(
+            table=BackgroundJob.__tablename__,
+            job_id=row.id,
+            workspace_id=row.workspace_id,
+            job_type=row.job_type,
+            timeout_seconds=max(1, int(row.timeout_seconds or 60)),
+        )
+        session.commit()
+        return claimed
+
+
+_DIALECT_CLAIMERS: dict[str, Callable[[], JobClaimer]] = {
+    "sqlite": SQLiteJobClaimer,
+}
+
+
+def register_dialect_claimer(dialect_name: str, factory: Callable[[], JobClaimer]) -> None:
+    """Register a dialect-specific ``JobClaimer`` factory (e.g. PostgreSQL ``SKIP LOCKED``)."""
+    _DIALECT_CLAIMERS[dialect_name.strip().lower()] = factory
+
+
+def create_job_claimer(engine: Engine) -> JobClaimer:
+    """Instantiate the registered ``JobClaimer`` for ``engine.dialect.name``."""
+    dialect = engine.dialect.name.strip().lower()
+    factory = _DIALECT_CLAIMERS.get(dialect)
+    if factory is None:
+        raise NotImplementedError(
+            f"No JobClaimer registered for SQLAlchemy dialect {dialect!r}."
+        )
+    return factory()
+
+
+class JobRegistry:
+    """Extensible registry mapping background job types and generation jobs to handlers."""
+
+    def __init__(self) -> None:
+        self._background_handlers: dict[str, BackgroundJobHandler] = {}
+        self._generation_handler: GenerationJobHandler | None = None
+
+    def register_background(self, job_type: str, handler: BackgroundJobHandler) -> None:
+        key = str(job_type or "").strip()
+        if not key:
+            raise ValueError("job_type must be a non-empty string.")
+        self._background_handlers[key] = handler
+
+    def get_background(self, job_type: str) -> BackgroundJobHandler | None:
+        return self._background_handlers.get(job_type)
+
+    def register_generation(self, handler: GenerationJobHandler) -> None:
+        self._generation_handler = handler
+
+    def get_generation(self) -> GenerationJobHandler | None:
+        return self._generation_handler
+
+
+def resolve_target_person_ids(
+    session: WorkspaceScopedSession,
+    *,
+    person_id: str | None = None,
+    household_id: str | None = None,
+) -> list[str]:
+    """Return all workspace person IDs targeted by a person or household reference."""
+    if person_id:
+        person = session.scalars(select(Person).where(Person.id == person_id)).first()
+        return [person.id] if person is not None else []
+    if household_id:
+        members = list(
+            session.scalars(
+                select(Person)
+                .where(Person.household_id == household_id)
+                .order_by(Person.sort_order.asc(), Person.name.asc(), Person.id.asc())
+            ).all()
+        )
+        return [m.id for m in members]
+    return []
+
+
+def record_sent_email_interaction(
+    session: WorkspaceScopedSession,
+    sent_msg: SentMessage,
+    *,
+    scheduled_job_id: str | None = None,
+    summary: str = "",
+) -> Interaction | None:
+    """Record one ``Interaction`` linked via ``InteractionParticipant`` to every targeted person."""
+    if sent_msg.is_test:
+        return None
+    participant_ids = resolve_target_person_ids(
+        session,
+        person_id=sent_msg.person_id,
+        household_id=sent_msg.household_id,
+    )
+    if not participant_ids:
+        return None
+
+    occurred_at = _as_utc(sent_msg.sent_at or utc_now())
+    interaction = Interaction(
+        workspace_id=session.workspace_id,
+        interaction_type="email",
+        direction="outbound",
+        subject=sent_msg.subject,
+        summary=summary or f"Sent email to {sent_msg.to_addr}",
+        occurred_at=occurred_at,
+        sent_message_id=sent_msg.id,
+        scheduled_job_id=scheduled_job_id or sent_msg.scheduled_job_id,
+        created_at=occurred_at,
+        updated_at=occurred_at,
+    )
+    session.add(interaction)
+    session.flush()
+
+    for pid in participant_ids:
+        session.add(
+            InteractionParticipant(
+                workspace_id=session.workspace_id,
+                interaction_id=interaction.id,
+                person_id=pid,
+                role="recipient",
+                created_at=occurred_at,
+            )
+        )
+        person = session.scalars(select(Person).where(Person.id == pid)).first()
+        if person is not None and (
+            person.last_contacted_at is None or occurred_at > _as_utc(person.last_contacted_at)
+        ):
+            person.last_contacted_at = occurred_at
+
+    session.flush()
+    return interaction
+
+
+class AsyncJobRunner:
+    """Single-loop embedded (or standalone) async job runner over the Perennote DB tables."""
+
+    def __init__(
+        self,
+        *,
+        engine: Engine,
+        media_store: MediaStoreAdapter,
+        mail_transport: MailTransportAdapter | None = None,
+        registry: JobRegistry | None = None,
+        claimer: JobClaimer | None = None,
+        lock_path: Path | str | None = None,
+        poll_interval_seconds: float = 0.25,
+        default_timeout_seconds: int = 60,
+        stale_sending_timeout: timedelta = STALE_SENDING_TIMEOUT,
+        enforce_solo_single_worker: bool = True,
+    ) -> None:
+        self.engine = engine
+        self.media_store = media_store
+        self.mail_transport = mail_transport
+        self.registry = registry or JobRegistry()
+        self.claimer = claimer or create_job_claimer(engine)
+        self.lock = SingleLoopLock(lock_path) if lock_path is not None else None
+        self.poll_interval_seconds = max(0.02, float(poll_interval_seconds))
+        self.default_timeout_seconds = max(1, int(default_timeout_seconds))
+        self.stale_sending_timeout = stale_sending_timeout
+        self.enforce_solo_single_worker = enforce_solo_single_worker
+
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._running = False
+
+    @property
+    def is_running(self) -> bool:
+        return self._running and self._task is not None and not self._task.done()
+
+    async def start(self) -> None:
+        if self.is_running:
+            return
+        if self.enforce_solo_single_worker:
+            validate_solo_worker_count()
+        if self.lock is not None:
+            self.lock.acquire()
+        try:
+            await self.recover_stale_jobs()
+            self._stop_event = asyncio.Event()
+            self._running = True
+            self._task = asyncio.create_task(self._run_loop(), name="perennote-async-job-runner")
+        except Exception:
+            self._running = False
+            if self.lock is not None:
+                self.lock.release()
+            raise
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._stop_event is not None:
+            self._stop_event.set()
+        task = self._task
+        self._task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        if self.lock is not None:
+            self.lock.release()
+
+    async def recover_stale_jobs(self, *, now: datetime | None = None) -> dict[str, int]:
+        """Recover stale ``sending`` emails and stuck ``running`` async jobs on startup."""
+        return await asyncio.to_thread(self._recover_stale_jobs_sync, now or utc_now())
+
+    def _recover_stale_jobs_sync(self, ref_now: datetime) -> dict[str, int]:
+        ref_utc = _as_utc(ref_now)
+        counts = {
+            "scheduled_stale_review_required": 0,
+            "background_timed_out": 0,
+            "generation_timed_out": 0,
+        }
+        with open_system_session(self.engine, reason="startup stale job discovery") as sys_session:
+            sending_wids = sorted(
+                set(
+                    sys_session.scalars(
+                        select(ScheduledJob.workspace_id).where(ScheduledJob.status == "sending")
+                    ).all()
+                )
+            )
+            running_bg_wids = sorted(
+                set(
+                    sys_session.scalars(
+                        select(BackgroundJob.workspace_id).where(BackgroundJob.status == "running")
+                    ).all()
+                )
+            )
+            running_gen_wids = sorted(
+                set(
+                    sys_session.scalars(
+                        select(GenerationJob.workspace_id).where(GenerationJob.status == "running")
+                    ).all()
+                )
+            )
+
+        if self.mail_transport is not None:
+            for wid in sending_wids:
+                with open_workspace_session(self.engine, wid) as ws_session:
+                    recovered = self.mail_transport.recover_stale_sending_jobs(
+                        ws_session,
+                        now=ref_utc,
+                        commit=True,
+                    )
+                    counts["scheduled_stale_review_required"] += len(recovered)
+
+        for wid in running_bg_wids:
+            with open_workspace_session(self.engine, wid) as ws_session:
+                rows = list(
+                    ws_session.scalars(
+                        select(BackgroundJob).where(BackgroundJob.status == "running")
+                    ).all()
+                )
+                changed = False
+                for row in rows:
+                    started = _as_utc(row.started_at or row.created_at)
+                    limit = timedelta(seconds=max(1, int(row.timeout_seconds or self.default_timeout_seconds)))
+                    if ref_utc - started >= limit:
+                        row.status = "timed_out"
+                        row.error = redact_job_error(
+                            f"Background job timed out before worker restart (limit {int(limit.total_seconds())}s)."
+                        )
+                        row.finished_at = ref_utc
+                        row.updated_at = ref_utc
+                        counts["background_timed_out"] += 1
+                        changed = True
+                if changed:
+                    ws_session.commit()
+
+        for wid in running_gen_wids:
+            with open_workspace_session(self.engine, wid) as ws_session:
+                rows = list(
+                    ws_session.scalars(
+                        select(GenerationJob).where(GenerationJob.status == "running")
+                    ).all()
+                )
+                changed = False
+                for row in rows:
+                    started = _as_utc(row.started_at or row.created_at)
+                    limit = timedelta(seconds=max(1, int(row.timeout_seconds or self.default_timeout_seconds)))
+                    if ref_utc - started >= limit:
+                        row.status = "timed_out"
+                        row.error = redact_job_error(
+                            f"Generation job timed out before worker restart (limit {int(limit.total_seconds())}s)."
+                        )
+                        row.finished_at = ref_utc
+                        row.updated_at = ref_utc
+                        counts["generation_timed_out"] += 1
+                        changed = True
+                if changed:
+                    ws_session.commit()
+
+        return counts
+
+    def _claim_next_sync(self, ref_now: datetime) -> ClaimedJob | None:
+        with open_system_session(self.engine, reason="async job runner claim") as sys_session:
+            return self.claimer.claim_next_job(sys_session, now=ref_now)
+
+    async def run_once(self, *, now: datetime | None = None) -> ClaimedJob | None:
+        """Claim and execute at most one runnable job; return the claimed job or ``None``."""
+        ref_now = _as_utc(now or utc_now())
+        claimed = await asyncio.to_thread(self._claim_next_sync, ref_now)
+        if claimed is None:
+            return None
+        if claimed.table == ScheduledJob.__tablename__:
+            await asyncio.to_thread(self._execute_scheduled_job_sync, claimed, ref_now)
+        elif claimed.table == BackgroundJob.__tablename__:
+            await self._execute_background_job(claimed)
+        elif claimed.table == GenerationJob.__tablename__:
+            await self._execute_generation_job(claimed)
+        return claimed
+
+    def _execute_scheduled_job_sync(self, claimed: ClaimedJob, ref_now: datetime) -> None:
+        with open_workspace_session(self.engine, claimed.workspace_id) as session:
+            job = session.scalars(
+                select(ScheduledJob).where(ScheduledJob.id == claimed.job_id)
+            ).first()
+            if job is None:
+                return
+            if self.mail_transport is None:
+                job.status = "failed"
+                job.error = "No mail transport adapter configured."
+                job.updated_at = utc_now()
+                session.commit()
+                return
+            if not job.eml_blob_key:
+                job.status = "failed"
+                job.error = "Scheduled .eml blob key is missing."
+                job.updated_at = utc_now()
+                session.commit()
+                return
+            try:
+                raw_eml = self.media_store.get_blob(session.workspace_id, job.eml_blob_key)
+                parsed_msg = BytesParser(policy=policy.default).parsebytes(raw_eml)
+                while "Date" in parsed_msg:
+                    del parsed_msg["Date"]
+                parsed_msg["Date"] = formatdate(timeval=ref_now.timestamp(), localtime=True)
+                try:
+                    stored_bcc = json.loads(job.bcc_json or "[]")
+                    if not isinstance(stored_bcc, list):
+                        stored_bcc = []
+                except json.JSONDecodeError:
+                    stored_bcc = []
+
+                sent_msg = self.mail_transport.send_message(
+                    session,
+                    parsed_msg,
+                    bcc_addrs=stored_bcc,
+                    card_draft_id=job.card_draft_id,
+                    scheduled_job_id=job.id,
+                    person_id=job.person_id,
+                    household_id=job.household_id,
+                    slug=job.slug,
+                    template=job.template,
+                    is_test=bool(job.is_test),
+                    now=ref_now,
+                    commit=False,
+                )
+            except Exception as exc:
+                fail_ts = utc_now()
+                redacted = redact_job_error(str(exc))
+                job.status = "failed"
+                job.error = redacted
+                job.updated_at = fail_ts
+                session.add(
+                    SentMessage(
+                        workspace_id=session.workspace_id,
+                        card_draft_id=job.card_draft_id,
+                        scheduled_job_id=job.id,
+                        person_id=job.person_id,
+                        household_id=job.household_id,
+                        slug=job.slug,
+                        template=job.template,
+                        from_email=job.from_email,
+                        to_addr=job.to_addr,
+                        bcc_json=job.bcc_json,
+                        subject=job.subject,
+                        is_test=bool(job.is_test),
+                        status="error",
+                        eml_blob_key="",
+                        archive_warning="",
+                        error=redacted,
+                        sent_at=fail_ts,
+                        created_at=fail_ts,
+                        updated_at=fail_ts,
+                    )
+                )
+                session.commit()
+                return
+
+            sent_ts = _as_utc(sent_msg.sent_at or utc_now())
+            job.status = "sent"
+            job.sent_at = sent_ts
+            job.sent_eml_blob_key = sent_msg.eml_blob_key
+            job.error = redact_job_error(sent_msg.archive_warning)
+            job.updated_at = sent_ts
+
+            if not job.is_test:
+                record_sent_email_interaction(session, sent_msg, scheduled_job_id=job.id)
+                if job.card_draft_id:
+                    draft = session.scalars(
+                        select(CardDraft).where(CardDraft.id == job.card_draft_id)
+                    ).first()
+                    if draft is not None and draft.campaign_item_id:
+                        ci = session.scalars(
+                            select(CampaignItem).where(CampaignItem.id == draft.campaign_item_id)
+                        ).first()
+                        if ci is not None:
+                            ci.decision = "Sent"
+                            ci.sent_on = sent_ts.date().isoformat()
+            session.commit()
+
+    async def _execute_background_job(self, claimed: ClaimedJob) -> None:
+        handler = self.registry.get_background(claimed.job_type)
+        if handler is None:
+            await asyncio.to_thread(
+                self._finalize_background_job_sync,
+                claimed,
+                "failed",
+                None,
+                f"No registered handler for background job_type {claimed.job_type!r}.",
+            )
+            return
+
+        async def _invoke() -> dict[str, Any]:
+            if inspect.iscoroutinefunction(handler):
+                with open_workspace_session(self.engine, claimed.workspace_id) as session:
+                    row = session.scalars(
+                        select(BackgroundJob).where(BackgroundJob.id == claimed.job_id)
+                    ).first()
+                    if row is None:
+                        return {}
+                    result = await handler(session, row)
+                    if session.new or session.dirty or session.deleted:
+                        session.commit()
+                    return dict(result or {})
+            return await asyncio.to_thread(self._invoke_sync_background_handler, claimed, handler)
+
+        try:
+            result = await asyncio.wait_for(_invoke(), timeout=claimed.timeout_seconds)
+        except TimeoutError:
+            await asyncio.to_thread(
+                self._finalize_background_job_sync,
+                claimed,
+                "timed_out",
+                None,
+                f"Background job timed out after {claimed.timeout_seconds}s.",
+            )
+            return
+        except Exception as exc:
+            await asyncio.to_thread(
+                self._finalize_background_job_sync,
+                claimed,
+                "failed",
+                None,
+                redact_job_error(str(exc)),
+            )
+            return
+
+        await asyncio.to_thread(
+            self._finalize_background_job_sync,
+            claimed,
+            "succeeded",
+            result,
+            "",
+        )
+
+    def _invoke_sync_background_handler(
+        self,
+        claimed: ClaimedJob,
+        handler: BackgroundJobHandler,
+    ) -> dict[str, Any]:
+        with open_workspace_session(self.engine, claimed.workspace_id) as session:
+            row = session.scalars(
+                select(BackgroundJob).where(BackgroundJob.id == claimed.job_id)
+            ).first()
+            if row is None:
+                return {}
+            out = handler(session, row)
+            if inspect.isawaitable(out):
+                raise TypeError("Synchronous background job handler unexpectedly returned an awaitable.")
+            if session.new or session.dirty or session.deleted:
+                session.commit()
+            return dict(out or {})
+
+    def _finalize_background_job_sync(
+        self,
+        claimed: ClaimedJob,
+        status: str,
+        result: dict[str, Any] | None,
+        error: str,
+    ) -> None:
+        now = utc_now()
+        with open_workspace_session(self.engine, claimed.workspace_id) as session:
+            row = session.scalars(
+                select(BackgroundJob).where(BackgroundJob.id == claimed.job_id)
+            ).first()
+            if row is None:
+                return
+            row.status = status
+            if result is not None:
+                row.result_json = json.dumps(result, ensure_ascii=False)
+            row.error = redact_job_error(error)
+            row.finished_at = now
+            row.updated_at = now
+            session.commit()
+
+    async def _execute_generation_job(self, claimed: ClaimedJob) -> None:
+        handler = self.registry.get_generation()
+        if handler is None:
+            await asyncio.to_thread(
+                self._finalize_generation_job_sync,
+                claimed,
+                "failed",
+                None,
+                "No registered handler for LLM generation jobs.",
+            )
+            return
+
+        async def _invoke() -> list[dict[str, Any]]:
+            if inspect.iscoroutinefunction(handler):
+                with open_workspace_session(self.engine, claimed.workspace_id) as session:
+                    row = session.scalars(
+                        select(GenerationJob).where(GenerationJob.id == claimed.job_id)
+                    ).first()
+                    if row is None:
+                        return []
+                    variants = await handler(session, row)
+                    if session.new or session.dirty or session.deleted:
+                        session.commit()
+                    return list(variants or [])
+            return await asyncio.to_thread(self._invoke_sync_generation_handler, claimed, handler)
+
+        try:
+            variants = await asyncio.wait_for(_invoke(), timeout=claimed.timeout_seconds)
+        except TimeoutError:
+            await asyncio.to_thread(
+                self._finalize_generation_job_sync,
+                claimed,
+                "timed_out",
+                None,
+                f"Generation job timed out after {claimed.timeout_seconds}s.",
+            )
+            return
+        except Exception as exc:
+            await asyncio.to_thread(
+                self._finalize_generation_job_sync,
+                claimed,
+                "failed",
+                None,
+                redact_job_error(str(exc)),
+            )
+            return
+
+        await asyncio.to_thread(
+            self._finalize_generation_job_sync,
+            claimed,
+            "succeeded",
+            variants,
+            "",
+        )
+
+    def _invoke_sync_generation_handler(
+        self,
+        claimed: ClaimedJob,
+        handler: GenerationJobHandler,
+    ) -> list[dict[str, Any]]:
+        with open_workspace_session(self.engine, claimed.workspace_id) as session:
+            row = session.scalars(
+                select(GenerationJob).where(GenerationJob.id == claimed.job_id)
+            ).first()
+            if row is None:
+                return []
+            out = handler(session, row)
+            if inspect.isawaitable(out):
+                raise TypeError("Synchronous generation job handler unexpectedly returned an awaitable.")
+            if session.new or session.dirty or session.deleted:
+                session.commit()
+            return list(out or [])
+
+    def _finalize_generation_job_sync(
+        self,
+        claimed: ClaimedJob,
+        status: str,
+        variants: list[dict[str, Any]] | None,
+        error: str,
+    ) -> None:
+        now = utc_now()
+        with open_workspace_session(self.engine, claimed.workspace_id) as session:
+            row = session.scalars(
+                select(GenerationJob).where(GenerationJob.id == claimed.job_id)
+            ).first()
+            if row is None:
+                return
+            row.status = status
+            if variants is not None:
+                row.variants_json = json.dumps(variants, ensure_ascii=False)
+            row.error = redact_job_error(error)
+            row.finished_at = now
+            row.updated_at = now
+            session.commit()
+
+    async def _run_loop(self) -> None:
+        assert self._stop_event is not None
+        try:
+            while self._running and not self._stop_event.is_set():
+                try:
+                    claimed = await self.run_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    claimed = None
+                if claimed is None:
+                    try:
+                        await asyncio.wait_for(
+                            self._stop_event.wait(),
+                            timeout=self.poll_interval_seconds,
+                        )
+                    except TimeoutError:
+                        pass
+        except asyncio.CancelledError:
+            raise
