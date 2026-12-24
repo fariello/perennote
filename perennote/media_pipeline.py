@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import io
 import struct
+import threading
 import warnings
 from dataclasses import dataclass
 from typing import Any, BinaryIO
@@ -37,6 +38,7 @@ ALLOWED_RASTER_FORMATS: frozenset[str] = frozenset({"JPEG", "PNG", "WEBP"})
 
 # Enforce Pillow's global decompression bomb threshold at import time.
 Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
+_PIL_LIMIT_LOCK = threading.Lock()
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _JPEG_SIGNATURE = b"\xff\xd8\xff"
@@ -494,27 +496,33 @@ def sanitize_media(
             _validate_jpeg_container(data_snapshot)
 
         # Open header lazily and verify dimensions BEFORE pixel decode.
-        prev_limit = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = max_pixels
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", Image.DecompressionBombWarning)
-                with Image.open(io.BytesIO(data_snapshot)) as opened:
-                    if opened.format != detected_format or opened.format not in ALLOWED_RASTER_FORMATS:
-                        raise UnsupportedMediaTypeError(
-                            f"Image header format mismatch: detected {detected_format}, parsed {opened.format!r}."
-                        )
-                    width, height = opened.size
-                    if width <= 0 or height <= 0:
-                        raise InvalidMediaPayloadError("Image has non-positive dimensions.")
-                    if width * height > max_pixels:
-                        raise InvalidMediaPayloadError(
-                            f"Image dimensions {width}x{height} ({width * height} pixels) exceed "
-                            f"maximum allowed {max_pixels} pixels."
-                        )
-                    # Decode pixels only after pixel-bomb limit passes.
-                    opened.load()
-                    transposed = ImageOps.exif_transpose(opened)
+            with _PIL_LIMIT_LOCK:
+                prev_limit = Image.MAX_IMAGE_PIXELS
+                if max_pixels != prev_limit:
+                    Image.MAX_IMAGE_PIXELS = max_pixels
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+                        with Image.open(io.BytesIO(data_snapshot)) as opened:
+                            if opened.format != detected_format or opened.format not in ALLOWED_RASTER_FORMATS:
+                                raise UnsupportedMediaTypeError(
+                                    f"Image header format mismatch: detected {detected_format}, parsed {opened.format!r}."
+                                )
+                            width, height = opened.size
+                            if width <= 0 or height <= 0:
+                                raise InvalidMediaPayloadError("Image has non-positive dimensions.")
+                            if width * height > max_pixels:
+                                raise InvalidMediaPayloadError(
+                                    f"Image dimensions {width}x{height} ({width * height} pixels) exceed "
+                                    f"maximum allowed {max_pixels} pixels."
+                                )
+                            # Decode pixels only after pixel-bomb limit passes.
+                            opened.load()
+                            transposed = ImageOps.exif_transpose(opened)
+                finally:
+                    if Image.MAX_IMAGE_PIXELS != prev_limit:
+                        Image.MAX_IMAGE_PIXELS = prev_limit
         except MediaPipelineError:
             raise
         except Image.DecompressionBombError as exc:
@@ -523,9 +531,8 @@ def sanitize_media(
             ) from exc
         except Exception as exc:
             raise InvalidMediaPayloadError(f"Corrupt or unreadable {detected_format} image.") from exc
-        finally:
-            Image.MAX_IMAGE_PIXELS = prev_limit
 
+        working: Image.Image | None = None
         try:
             crop = _parse_crop_rect(
                 crop_x,
@@ -567,6 +574,8 @@ def sanitize_media(
                 content_type = "image/png"
                 extension = ".png"
         finally:
+            if working is not None and working is not transposed:
+                working.close()
             transposed.close()
 
         return SanitizedMediaResult(

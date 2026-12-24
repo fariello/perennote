@@ -1385,13 +1385,44 @@ def create_app(
         profile = _workspace_profile_dict(ws, cfg_mod.load_profile(paths))
         location = str(profile.get("location") or "")
         raw_data = payload.model_dump(exclude_none=True)
-        note_payload = raw_data.get("note") if isinstance(raw_data.get("note"), dict) else raw_data
 
         draft: CardDraft | None = None
         if payload.draft_id:
             draft = session.scalars(select(CardDraft).where(CardDraft.id == payload.draft_id)).first()
             if draft is None:
                 raise HTTPException(status_code=404, detail="Card draft not found.")
+
+        if isinstance(raw_data.get("note"), dict):
+            note_payload = dict(raw_data["note"])
+        elif draft is not None:
+            note_payload = {
+                "slug": draft.slug,
+                "template": draft.template,
+                "subject": draft.subject,
+                "title": draft.title,
+                "subtitle": draft.subtitle,
+                "salutation": draft.salutation,
+                "paragraphs": _parse_json_list(draft.paragraphs_json),
+                "closing": draft.closing,
+                "include_signature_image": bool(draft.include_signature_image),
+                "footer_style": draft.footer_style,
+            }
+            for key in (
+                "slug",
+                "template",
+                "subject",
+                "title",
+                "subtitle",
+                "salutation",
+                "paragraphs",
+                "closing",
+                "include_signature_image",
+                "footer_style",
+            ):
+                if key in raw_data:
+                    note_payload[key] = raw_data[key]
+        else:
+            note_payload = raw_data
 
         signer_group_id = (
             payload.signer_group_id

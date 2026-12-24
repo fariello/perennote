@@ -1261,6 +1261,29 @@ class TestSignersAndMediaAPI(unittest.TestCase):
                                 headers=alpha_hdrs,
                             )
                             self.assertEqual(r_del_grp_409.status_code, 409)
+                            # Verify rollback preserved ordered signer_group_members
+                            r_grp_after_409 = await client.get(
+                                f"/api/signer-groups/{grp['id']}",
+                                headers={"X-Test-Workspace": "ws-alpha"},
+                            )
+                            self.assertEqual(r_grp_after_409.status_code, 200)
+                            self.assertEqual(
+                                r_grp_after_409.json()["signer_group"]["member_signer_ids"],
+                                [signer1["id"], signer2["id"]],
+                            )
+
+                            # Signer group save also refuses unsafe URLs (HTTP 422)
+                            r_bad_grp_url = await client.post(
+                                "/api/signer-groups",
+                                headers=alpha_hdrs,
+                                json={
+                                    "name": "Unsafe Group",
+                                    "footer_links": [
+                                        {"label": "Bad", "href": "javascript:alert(1)"}
+                                    ],
+                                },
+                            )
+                            self.assertEqual(r_bad_grp_url.status_code, 422)
 
                             # Remove Marcus from Vance Household; verify historical interaction remains accurate for both!
                             r_leave = await client.patch(
@@ -1303,6 +1326,29 @@ class TestSignersAndMediaAPI(unittest.TestCase):
                             self.assertEqual(r_adhoc.status_code, 201, r_adhoc.text)
                             adhoc_draft = r_adhoc.json()["draft"]
                             self.assertIsNone(adhoc_draft["campaign_item_id"])
+
+                            # Preview by draft_id alone loads draft text, signer group, photo, and omit_private_footer
+                            r_prev_draft = await client.post(
+                                "/api/preview",
+                                headers=alpha_hdrs,
+                                json={"draft_id": adhoc_draft["id"]},
+                            )
+                            self.assertEqual(r_prev_draft.status_code, 200, r_prev_draft.text)
+                            prev_draft_body = r_prev_draft.json()
+                            self.assertIn("Dear Elena,", prev_draft_body["html"])
+                            self.assertIn("Thank you for hosting us!", prev_draft_body["html"])
+                            self.assertIn('data-photo-layout="framed_inset"', prev_draft_body["html"])
+                            self.assertIn("mailto:family@example.com", prev_draft_body["html"])
+
+                            r_prev_pub = await client.post(
+                                "/api/preview",
+                                headers=alpha_hdrs,
+                                json={"draft_id": adhoc_draft["id"], "omit_private_footer": True},
+                            )
+                            self.assertEqual(r_prev_pub.status_code, 200, r_prev_pub.text)
+                            self.assertIn("Thank you for hosting us!", r_prev_pub.json()["html"])
+                            self.assertNotIn("mailto:family@example.com", r_prev_pub.json()["html"])
+                            self.assertIn("https://example.com/mercer", r_prev_pub.json()["html"])
 
                             r_send_adhoc = await client.post(
                                 "/api/send",
