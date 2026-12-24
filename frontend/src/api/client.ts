@@ -1,0 +1,677 @@
+import type {
+  Campaign,
+  CampaignItem,
+  CampaignItemPayload,
+  CampaignPayload,
+  CardDraft,
+  CardDraftPayload,
+  DirectoryEntry,
+  DirectoryEntryCreate,
+  DirectoryPromotePayload,
+  Household,
+  HouseholdPayload,
+  Interaction,
+  InteractionCreatePayload,
+  OccasionDate,
+  OccasionDateInput,
+  Person,
+  PersonChannel,
+  PersonChannelInput,
+  PersonPayload,
+  PreviewResponse,
+  ScheduledJob,
+  SendOrSchedulePayload,
+  SentMessage,
+  StudioConfig,
+  TodayUpcomingResponse,
+  WorkspaceUpdatePayload,
+  XlsxImportStats,
+} from "../types/api";
+
+const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const CSRF_COOKIE_NAME = "perennote_csrf";
+const CSRF_HEADER_NAME = "X-CSRF-Token";
+const CSRF_REQUESTED_WITH_HEADER = "X-Requested-With";
+const CSRF_REQUESTED_WITH_VALUE = "perennote-app";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+  readonly friendlyMessage: string;
+
+  constructor(status: number, detail: string) {
+    const friendly = formatFriendlyHttpError(status, detail);
+    super(friendly);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+    this.friendlyMessage = friendly;
+  }
+}
+
+function formatFriendlyHttpError(status: number, detail: string): string {
+  const cleanDetail = detail.trim();
+  if (status === 401) {
+    return cleanDetail
+      ? `Authentication required (HTTP 401): ${cleanDetail}`
+      : "Authentication required (HTTP 401). Sign in or check reverse-proxy authentication.";
+  }
+  if (status === 403) {
+    return cleanDetail
+      ? `Access or CSRF check refused (HTTP 403): ${cleanDetail}`
+      : "Request refused (HTTP 403). Reload the page to refresh your session and CSRF token.";
+  }
+  if (status === 422) {
+    return cleanDetail
+      ? `Validation error (HTTP 422): ${cleanDetail}`
+      : "Validation error (HTTP 422). Check the highlighted inputs and try again.";
+  }
+  if (status === 404) {
+    return cleanDetail
+      ? `Not found (HTTP 404): ${cleanDetail}`
+      : "The requested record was not found (HTTP 404).";
+  }
+  if (status === 409) {
+    return cleanDetail
+      ? `Conflict (HTTP 409): ${cleanDetail}`
+      : "This action conflicts with the current record state (HTTP 409).";
+  }
+  if (status === 502) {
+    return cleanDetail
+      ? `Mail delivery error (HTTP 502): ${cleanDetail}`
+      : "Upstream mail transport failed (HTTP 502).";
+  }
+  return cleanDetail
+    ? `Request failed (HTTP ${status}): ${cleanDetail}`
+    : `Request failed with HTTP status ${status}.`;
+}
+
+export function resolveApiUrl(
+  path: string,
+  query?: Record<string, string | number | boolean | null | undefined>,
+): string {
+  const normalizedPath = path.replace(/^\/+/, "");
+  const baseUri =
+    typeof document !== "undefined" && document.baseURI
+      ? document.baseURI
+      : window.location.href;
+  const url = new URL(normalizedPath, baseUri);
+  if (query) {
+    for (const [key, val] of Object.entries(query)) {
+      if (val !== undefined && val !== null && val !== "") {
+        url.searchParams.set(key, String(val));
+      }
+    }
+  }
+  return url.toString();
+}
+
+function readCookie(name: string): string | null {
+  if (typeof document === "undefined" || !document.cookie) {
+    return null;
+  }
+  const prefix = `${name}=`;
+  const parts = document.cookie.split(";");
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return null;
+}
+
+async function extractErrorDetail(response: Response): Promise<string> {
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    try {
+      const data = (await response.json()) as {
+        detail?: string | Array<{ msg?: string; loc?: unknown[] }>;
+      };
+      if (typeof data.detail === "string") {
+        return data.detail;
+      }
+      if (Array.isArray(data.detail)) {
+        return data.detail
+          .map((item) => {
+            const loc = Array.isArray(item.loc)
+              ? item.loc.slice(1).join(".")
+              : "";
+            return loc ? `${loc}: ${item.msg || "invalid"}` : item.msg || "invalid";
+          })
+          .join("; ");
+      }
+    } catch {
+      return response.statusText || "";
+    }
+  }
+  try {
+    const text = await response.text();
+    return text.slice(0, 300);
+  } catch {
+    return response.statusText || "";
+  }
+}
+
+interface RequestOptions {
+  method?: string;
+  body?: unknown;
+  query?: Record<string, string | number | boolean | null | undefined>;
+  signal?: AbortSignal;
+}
+
+class PerennoteApiClient {
+  private lastCsrfToken = "";
+
+  setCsrfToken(token: string | undefined): void {
+    if (token && token.trim()) {
+      this.lastCsrfToken = token.trim();
+    }
+  }
+
+  private buildMutationHeaders(base?: HeadersInit): Headers {
+    const headers = new Headers(base);
+    headers.set(CSRF_REQUESTED_WITH_HEADER, CSRF_REQUESTED_WITH_VALUE);
+    const cookieToken = readCookie(CSRF_COOKIE_NAME);
+    if (cookieToken) {
+      headers.set(CSRF_HEADER_NAME, cookieToken);
+      this.lastCsrfToken = cookieToken;
+    } else if (this.lastCsrfToken && readCookie(CSRF_COOKIE_NAME)) {
+      headers.set(CSRF_HEADER_NAME, this.lastCsrfToken);
+    }
+    return headers;
+  }
+
+  private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const method = (options.method || "GET").toUpperCase();
+    const url = resolveApiUrl(path, options.query);
+    const isMutation = STATE_CHANGING_METHODS.has(method);
+    const headers = isMutation ? this.buildMutationHeaders() : new Headers();
+    headers.set("Accept", "application/json");
+
+    let body: BodyInit | undefined;
+    if (options.body instanceof FormData) {
+      body = options.body;
+    } else if (options.body !== undefined) {
+      headers.set("Content-Type", "application/json");
+      body = JSON.stringify(options.body);
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method,
+        credentials: "same-origin",
+        headers,
+        body,
+        signal: options.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw err;
+      }
+      throw new ApiError(
+        0,
+        "Unable to reach the Perennote server. Check your network connection or local server status.",
+      );
+    }
+
+    if (!response.ok) {
+      const detail = await extractErrorDetail(response);
+      throw new ApiError(response.status, detail);
+    }
+
+    return (await response.json()) as T;
+  }
+
+  // Config & Workspace
+  async getConfig(): Promise<StudioConfig> {
+    const cfg = await this.request<StudioConfig>("api/config");
+    this.setCsrfToken(cfg.csrf_token);
+    return cfg;
+  }
+
+  async updateWorkspace(payload: WorkspaceUpdatePayload): Promise<{
+    workspace: Record<string, unknown>;
+  }> {
+    return this.request("api/workspace", { method: "PATCH", body: payload });
+  }
+
+  async previewCard(
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<PreviewResponse> {
+    return this.request<PreviewResponse>("api/preview", {
+      method: "POST",
+      body: payload,
+      signal,
+    });
+  }
+
+  // People & Channels
+  async listPeople(params?: {
+    q?: string;
+    circle?: string;
+    household_id?: string;
+  }): Promise<Person[]> {
+    const res = await this.request<{ people: Person[] }>("api/people", {
+      query: params,
+    });
+    return res.people;
+  }
+
+  async createPerson(payload: PersonPayload): Promise<Person> {
+    const res = await this.request<{ person: Person }>("api/people", {
+      method: "POST",
+      body: payload,
+    });
+    return res.person;
+  }
+
+  async updatePerson(personId: string, payload: PersonPayload): Promise<Person> {
+    const res = await this.request<{ person: Person }>(
+      `api/people/${encodeURIComponent(personId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.person;
+  }
+
+  async deletePerson(personId: string): Promise<void> {
+    await this.request(`api/people/${encodeURIComponent(personId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async createPersonChannel(
+    personId: string,
+    payload: PersonChannelInput,
+  ): Promise<PersonChannel> {
+    const res = await this.request<{ channel: PersonChannel }>(
+      `api/people/${encodeURIComponent(personId)}/channels`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+    return res.channel;
+  }
+
+  async updatePersonChannel(
+    channelId: string,
+    payload: Partial<PersonChannelInput>,
+  ): Promise<PersonChannel> {
+    const res = await this.request<{ channel: PersonChannel }>(
+      `api/person-channels/${encodeURIComponent(channelId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.channel;
+  }
+
+  async deletePersonChannel(channelId: string): Promise<void> {
+    await this.request(`api/person-channels/${encodeURIComponent(channelId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  // Occasion Dates & Today/Upcoming
+  async createOccasionDate(
+    personId: string,
+    payload: OccasionDateInput,
+  ): Promise<OccasionDate> {
+    const res = await this.request<{ occasion_date: OccasionDate }>(
+      `api/people/${encodeURIComponent(personId)}/occasion-dates`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+    return res.occasion_date;
+  }
+
+  async updateOccasionDate(
+    occasionId: string,
+    payload: Partial<OccasionDateInput>,
+  ): Promise<OccasionDate> {
+    const res = await this.request<{ occasion_date: OccasionDate }>(
+      `api/occasion-dates/${encodeURIComponent(occasionId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.occasion_date;
+  }
+
+  async deleteOccasionDate(occasionId: string): Promise<void> {
+    await this.request(`api/occasion-dates/${encodeURIComponent(occasionId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async getTodayUpcoming(params?: {
+    days?: number;
+    as_of?: string;
+  }): Promise<TodayUpcomingResponse> {
+    return this.request<TodayUpcomingResponse>("api/today-upcoming", {
+      query: params,
+    });
+  }
+
+  // Directory Entries
+  async listDirectory(params?: {
+    q?: string;
+    unpromoted_only?: boolean;
+    limit?: number;
+  }): Promise<DirectoryEntry[]> {
+    const res = await this.request<{ entries: DirectoryEntry[] }>("api/directory", {
+      query: params,
+    });
+    return res.entries;
+  }
+
+  async createDirectoryEntry(
+    payload: DirectoryEntryCreate,
+  ): Promise<DirectoryEntry> {
+    const res = await this.request<{ entry: DirectoryEntry }>("api/directory", {
+      method: "POST",
+      body: payload,
+    });
+    return res.entry;
+  }
+
+  async promoteDirectoryEntry(
+    entryId: string,
+    payload?: DirectoryPromotePayload,
+  ): Promise<{
+    already_promoted: boolean;
+    entry: DirectoryEntry;
+    person: Person;
+  }> {
+    return this.request(
+      `api/directory/${encodeURIComponent(entryId)}/promote`,
+      {
+        method: "POST",
+        body: payload || {},
+      },
+    );
+  }
+
+  // Households
+  async listHouseholds(): Promise<Household[]> {
+    const res = await this.request<{ households: Household[] }>("api/households");
+    return res.households;
+  }
+
+  async createHousehold(payload: HouseholdPayload): Promise<Household> {
+    const res = await this.request<{ household: Household }>("api/households", {
+      method: "POST",
+      body: payload,
+    });
+    return res.household;
+  }
+
+  async updateHousehold(
+    householdId: string,
+    payload: HouseholdPayload,
+  ): Promise<Household> {
+    const res = await this.request<{ household: Household }>(
+      `api/households/${encodeURIComponent(householdId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.household;
+  }
+
+  async deleteHousehold(householdId: string): Promise<void> {
+    await this.request(`api/households/${encodeURIComponent(householdId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  // Campaigns & Items
+  async listCampaigns(): Promise<Campaign[]> {
+    const res = await this.request<{ campaigns: Campaign[] }>("api/campaigns");
+    return res.campaigns;
+  }
+
+  async createCampaign(payload: CampaignPayload): Promise<Campaign> {
+    const res = await this.request<{ campaign: Campaign }>("api/campaigns", {
+      method: "POST",
+      body: payload,
+    });
+    return res.campaign;
+  }
+
+  async getCampaign(
+    campaignId: string,
+  ): Promise<{ campaign: Campaign; items: CampaignItem[] }> {
+    return this.request(`api/campaigns/${encodeURIComponent(campaignId)}`);
+  }
+
+  async updateCampaign(
+    campaignId: string,
+    payload: CampaignPayload,
+  ): Promise<Campaign> {
+    const res = await this.request<{ campaign: Campaign }>(
+      `api/campaigns/${encodeURIComponent(campaignId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.campaign;
+  }
+
+  async deleteCampaign(campaignId: string): Promise<void> {
+    await this.request(`api/campaigns/${encodeURIComponent(campaignId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async createCampaignItem(
+    campaignId: string,
+    payload: CampaignItemPayload,
+  ): Promise<CampaignItem> {
+    const res = await this.request<{ item: CampaignItem }>(
+      `api/campaigns/${encodeURIComponent(campaignId)}/items`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+    return res.item;
+  }
+
+  async updateCampaignItem(
+    itemId: string,
+    payload: CampaignItemPayload,
+  ): Promise<CampaignItem> {
+    const res = await this.request<{ item: CampaignItem }>(
+      `api/campaign-items/${encodeURIComponent(itemId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.item;
+  }
+
+  async deleteCampaignItem(itemId: string): Promise<void> {
+    await this.request(`api/campaign-items/${encodeURIComponent(itemId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  // Card Drafts
+  async listDrafts(params?: {
+    campaign_item_id?: string;
+    person_id?: string;
+    household_id?: string;
+    ad_hoc_only?: boolean;
+  }): Promise<CardDraft[]> {
+    const res = await this.request<{ drafts: CardDraft[] }>("api/drafts", {
+      query: params,
+    });
+    return res.drafts;
+  }
+
+  async createDraft(payload: CardDraftPayload): Promise<CardDraft> {
+    const res = await this.request<{ draft: CardDraft }>("api/drafts", {
+      method: "POST",
+      body: payload,
+    });
+    return res.draft;
+  }
+
+  async updateDraft(
+    draftId: string,
+    payload: CardDraftPayload,
+  ): Promise<CardDraft> {
+    const res = await this.request<{ draft: CardDraft }>(
+      `api/drafts/${encodeURIComponent(draftId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.draft;
+  }
+
+  async deleteDraft(draftId: string): Promise<void> {
+    await this.request(`api/drafts/${encodeURIComponent(draftId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  // Interactions Timeline
+  async listInteractions(params?: {
+    person_id?: string;
+    interaction_type?: string;
+    limit?: number;
+  }): Promise<Interaction[]> {
+    const res = await this.request<{ interactions: Interaction[] }>(
+      "api/interactions",
+      { query: params },
+    );
+    return res.interactions;
+  }
+
+  async createInteraction(
+    payload: InteractionCreatePayload,
+  ): Promise<Interaction> {
+    const res = await this.request<{ interaction: Interaction }>(
+      "api/interactions",
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+    return res.interaction;
+  }
+
+  // Send, Schedule, Sent History
+  async sendEmail(payload: SendOrSchedulePayload): Promise<{
+    ok: boolean;
+    sent_message: SentMessage;
+    interaction: Interaction | null;
+  }> {
+    return this.request("api/send", {
+      method: "POST",
+      body: payload,
+    });
+  }
+
+  async listScheduledJobs(status?: string): Promise<ScheduledJob[]> {
+    const res = await this.request<{ jobs: ScheduledJob[] }>(
+      "api/scheduled-jobs",
+      { query: { status } },
+    );
+    return res.jobs;
+  }
+
+  async createScheduledJob(
+    payload: SendOrSchedulePayload,
+  ): Promise<ScheduledJob> {
+    const res = await this.request<{ ok: boolean; job: ScheduledJob }>(
+      "api/scheduled-jobs",
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+    return res.job;
+  }
+
+  async cancelScheduledJob(jobId: string): Promise<ScheduledJob> {
+    const res = await this.request<{ ok: boolean; job: ScheduledJob }>(
+      `api/scheduled-jobs/${encodeURIComponent(jobId)}/cancel`,
+      {
+        method: "POST",
+        body: {},
+      },
+    );
+    return res.job;
+  }
+
+  async listSentMessages(params?: {
+    person_id?: string;
+    household_id?: string;
+    limit?: number;
+  }): Promise<SentMessage[]> {
+    const res = await this.request<{ sent_messages: SentMessage[] }>(
+      "api/sent-messages",
+      { query: params },
+    );
+    return res.sent_messages;
+  }
+
+  // .xlsx Import & Export
+  async importXlsx(file: File, overwrite = false): Promise<XlsxImportStats> {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await this.request<{ ok: boolean; stats: XlsxImportStats }>(
+      "api/xlsx/import",
+      {
+        method: "POST",
+        body: form,
+        query: { overwrite },
+      },
+    );
+    return res.stats;
+  }
+
+  async downloadXlsx(): Promise<string> {
+    const url = resolveApiUrl("api/xlsx/export");
+    const response = await fetch(url, {
+      method: "GET",
+      credentials: "same-origin",
+    });
+    if (!response.ok) {
+      const detail = await extractErrorDetail(response);
+      throw new ApiError(response.status, detail);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("content-disposition") || "";
+    const match = /filename="?([^"]+)"?/i.exec(disposition);
+    const filename = match ? match[1] : "perennote-export.xlsx";
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    return filename;
+  }
+}
+
+export const apiClient = new PerennoteApiClient();

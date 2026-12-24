@@ -1,0 +1,512 @@
+export interface CategoryOption {
+  id: string;
+  label: string;
+}
+
+export interface TemplateSummary {
+  id: string;
+  name: string;
+  category: string;
+  description?: string;
+  default_subject?: string;
+  default_title?: string;
+  default_subtitle?: string;
+  default_salutation?: string;
+  default_closing?: string;
+  style?: Record<string, unknown>;
+}
+
+export interface StudioConfig {
+  workspace_id: string;
+  workspace_name: string;
+  from_email: string;
+  from_name: string;
+  default_bcc_email: string;
+  location: string;
+  default_footer: string;
+  writing_style_md: string;
+  smtp_configured: boolean;
+  llm_backend_count: number;
+  authenticated_user: string;
+  role: string;
+  csrf_token: string;
+  current_month_year: string;
+  categories: CategoryOption[];
+  templates: TemplateSummary[];
+  summary: {
+    people: number;
+    households: number;
+    campaigns: number;
+  };
+}
+
+export interface WorkspaceUpdatePayload {
+  name?: string;
+  from_name?: string;
+  from_email?: string;
+  default_bcc_email?: string;
+  location?: string;
+  default_footer_key?: string;
+  writing_style_md?: string;
+}
+
+export type ChannelType =
+  | "email"
+  | "work_email"
+  | "phone"
+  | "linkedin"
+  | "postal"
+  | "website"
+  | "social"
+  | "other";
+
+export interface PersonChannel {
+  id: string;
+  workspace_id: string;
+  person_id: string;
+  channel_type: string;
+  label: string;
+  value: string;
+  is_primary: boolean;
+  verified: boolean;
+  source: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface PersonChannelInput {
+  channel_type: string;
+  label?: string;
+  value: string;
+  is_primary?: boolean;
+  verified?: boolean;
+  source?: string;
+}
+
+export type OccasionType =
+  | "birthday"
+  | "anniversary"
+  | "work_anniversary"
+  | "follow_up"
+  | "custom";
+
+export type RecurrenceType = "annual" | "none";
+
+export interface OccasionDate {
+  id: string;
+  workspace_id: string;
+  person_id: string;
+  occasion_type: OccasionType;
+  label: string;
+  raw_date: string;
+  month: number | null;
+  day: number | null;
+  year: number | null;
+  recurrence: RecurrenceType;
+  notes: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface OccasionDateInput {
+  person_id?: string;
+  occasion_type: OccasionType;
+  label?: string;
+  raw_date?: string;
+  month?: number | null;
+  day?: number | null;
+  year?: number | null;
+  recurrence?: RecurrenceType;
+  notes?: string;
+}
+
+export interface Person {
+  id: string;
+  workspace_id: string;
+  household_id: string | null;
+  name: string;
+  salutation_name: string;
+  circle: string;
+  history: string;
+  private_notes: string;
+  private_notes_url: string;
+  followup_plan: string;
+  geography: string;
+  affiliation: string;
+  position: string;
+  address_source: string;
+  address_source_url: string;
+  evidence: string;
+  evidence_url: string;
+  connected_date: string;
+  latest_sample: string;
+  keep_in_touch_days: number | null;
+  last_contacted_at: string | null;
+  extra_links: Record<string, string>;
+  extra_comments: Record<string, string>;
+  sort_order: number;
+  is_placeholder: boolean;
+  channels: PersonChannel[];
+  occasions: OccasionDate[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface PersonPayload {
+  name?: string;
+  household_id?: string | null;
+  salutation_name?: string;
+  circle?: string;
+  history?: string;
+  private_notes?: string;
+  private_notes_url?: string;
+  followup_plan?: string;
+  geography?: string;
+  affiliation?: string;
+  position?: string;
+  address_source?: string;
+  address_source_url?: string;
+  evidence?: string;
+  evidence_url?: string;
+  connected_date?: string;
+  latest_sample?: string;
+  keep_in_touch_days?: number | null;
+  last_contacted_at?: string | null;
+  extra_links?: Record<string, string>;
+  extra_comments?: Record<string, string>;
+  sort_order?: number;
+  is_placeholder?: boolean;
+  channels?: PersonChannelInput[];
+  occasions?: OccasionDateInput[];
+}
+
+export interface DirectoryEntry {
+  id: string;
+  workspace_id: string;
+  name: string;
+  status_at_import: string;
+  organization: string;
+  role_at_export: string;
+  connected_date: string;
+  messages_out_in: string;
+  endorsements: string;
+  linkedin_url: string;
+  export_email: string;
+  promoted_person_id: string | null;
+  extra_links: Record<string, string>;
+  extra_comments: Record<string, string>;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface DirectoryEntryCreate {
+  name: string;
+  status_at_import?: string;
+  organization?: string;
+  role_at_export?: string;
+  connected_date?: string;
+  messages_out_in?: string;
+  endorsements?: string;
+  linkedin_url?: string;
+  export_email?: string;
+}
+
+export interface DirectoryPromotePayload {
+  circle?: string;
+  salutation_name?: string;
+  campaign_id?: string | null;
+  wave?: string;
+}
+
+export interface HouseholdMemberSummary {
+  id: string;
+  name: string;
+  salutation_name: string;
+}
+
+export interface Household {
+  id: string;
+  workspace_id: string;
+  name: string;
+  salutation_name: string;
+  postal_address: string;
+  notes: string;
+  member_ids: string[];
+  members: HouseholdMemberSummary[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface HouseholdPayload {
+  name?: string;
+  salutation_name?: string;
+  postal_address?: string;
+  notes?: string;
+  member_ids?: string[];
+}
+
+export interface UpcomingOccasionItem {
+  id: string;
+  person_id: string;
+  person_name: string;
+  occasion_type: OccasionType;
+  label: string;
+  next_date: string;
+  days_until: number;
+  is_today: boolean;
+  recurrence: RecurrenceType;
+  notes: string;
+}
+
+export interface OverdueContactItem {
+  person_id: string;
+  person_name: string;
+  circle: string;
+  keep_in_touch_days: number;
+  last_contacted_at: string | null;
+  days_since_contact: number | null;
+  days_overdue: number;
+}
+
+export interface TodayUpcomingResponse {
+  as_of: string;
+  lookahead_days: number;
+  today: UpcomingOccasionItem[];
+  upcoming_occasions: UpcomingOccasionItem[];
+  overdue_contacts: OverdueContactItem[];
+}
+
+export type CampaignDecision =
+  | "Review"
+  | "Draft"
+  | "Scheduled"
+  | "Sent"
+  | "Hold"
+  | "Skip";
+
+export interface Campaign {
+  id: string;
+  workspace_id: string;
+  name: string;
+  occasion_type: string;
+  description: string;
+  status: string;
+  default_template: string;
+  decision_counts?: Record<string, number>;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface CampaignPayload {
+  name?: string;
+  occasion_type?: string;
+  description?: string;
+  status?: string;
+  default_template?: string;
+}
+
+export interface CampaignItem {
+  id: string;
+  workspace_id: string;
+  campaign_id: string;
+  person_id: string | null;
+  household_id: string | null;
+  wave: string;
+  decision: CampaignDecision;
+  note_idea: string;
+  note_idea_comment: string;
+  approved_detail: string;
+  sent_on: string;
+  sort_order: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface CampaignItemPayload {
+  person_id?: string | null;
+  household_id?: string | null;
+  wave?: string;
+  decision?: CampaignDecision;
+  note_idea?: string;
+  note_idea_comment?: string;
+  approved_detail?: string;
+  sent_on?: string;
+  sort_order?: number;
+}
+
+export interface CardDraft {
+  id: string;
+  workspace_id: string;
+  slug: string;
+  campaign_item_id: string | null;
+  person_id: string | null;
+  household_id: string | null;
+  signer_group_id: string | null;
+  photo_media_asset_id: string | null;
+  photo_layout: string;
+  photo_caption: string;
+  occasion_type: string;
+  template: string;
+  to_addrs: string[];
+  subject: string;
+  title: string;
+  subtitle: string;
+  salutation: string;
+  paragraphs: string[];
+  closing: string;
+  include_signature_image: boolean;
+  footer_style: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface CardDraftPayload {
+  slug?: string;
+  campaign_item_id?: string | null;
+  person_id?: string | null;
+  household_id?: string | null;
+  occasion_type?: string;
+  template?: string;
+  to_addrs?: string[];
+  subject?: string;
+  title?: string;
+  subtitle?: string;
+  salutation?: string;
+  paragraphs?: string[];
+  closing?: string;
+  include_signature_image?: boolean;
+  footer_style?: string;
+}
+
+export interface InteractionParticipantItem {
+  id: string;
+  person_id: string;
+  role: string;
+  person_name: string;
+}
+
+export interface Interaction {
+  id: string;
+  workspace_id: string;
+  interaction_type: string;
+  direction: string;
+  subject: string;
+  summary: string;
+  occurred_at: string | null;
+  sent_message_id: string | null;
+  social_post_id: string | null;
+  scheduled_job_id: string | null;
+  participants: InteractionParticipantItem[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface InteractionCreatePayload {
+  interaction_type: string;
+  direction?: string;
+  subject?: string;
+  summary?: string;
+  occurred_at?: string | null;
+  person_id?: string | null;
+  household_id?: string | null;
+  participant_person_ids?: string[];
+}
+
+export interface ScheduledJob {
+  id: string;
+  workspace_id: string;
+  card_draft_id: string | null;
+  person_id: string | null;
+  household_id: string | null;
+  slug: string;
+  status: string;
+  send_at: string | null;
+  sending_started_at: string | null;
+  sent_at: string | null;
+  cancelled_at: string | null;
+  template: string;
+  from_email: string;
+  from_name: string;
+  to_addr: string;
+  bcc: string[];
+  subject: string;
+  is_test: boolean;
+  eml_blob_key: string | null;
+  sent_eml_blob_key: string | null;
+  error: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface SentMessage {
+  id: string;
+  workspace_id: string;
+  card_draft_id: string | null;
+  scheduled_job_id: string | null;
+  person_id: string | null;
+  household_id: string | null;
+  slug: string;
+  template: string;
+  from_email: string;
+  to_addr: string;
+  bcc: string[];
+  subject: string;
+  is_test: boolean;
+  status: string;
+  eml_blob_key: string | null;
+  archive_warning: string | null;
+  error: string | null;
+  sent_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface SendOrSchedulePayload {
+  draft_id?: string | null;
+  person_id?: string | null;
+  household_id?: string | null;
+  mode?: "live" | "test";
+  send_at?: string | null;
+  to?: string | null;
+  to_addrs?: string[] | null;
+  bcc?: string[] | string | null;
+  from_email?: string | null;
+  from_name?: string | null;
+  note?: {
+    slug?: string;
+    template?: string;
+    subject?: string;
+    title?: string;
+    subtitle?: string;
+    salutation?: string;
+    paragraphs?: string[];
+    closing?: string;
+    include_signature_image?: boolean;
+    footer_style?: string;
+  };
+}
+
+export interface PreviewResponse {
+  html: string;
+  text: string;
+}
+
+export interface XlsxImportStats {
+  contacts_imported?: number;
+  contacts_updated?: number;
+  directory_imported?: number;
+  people_created?: number;
+  people_updated?: number;
+  directory_created?: number;
+  [key: string]: unknown;
+}
+
+export type StudioViewId =
+  | "today"
+  | "people"
+  | "directory"
+  | "households"
+  | "campaigns"
+  | "composer"
+  | "timeline"
+  | "settings";

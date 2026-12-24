@@ -39,6 +39,10 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+# Frontend dependencies and Vite build output (built at CI and deploy time)
+frontend/node_modules/
+perennote/static/dist/
+
 # OS and editor cruft
 .DS_Store
 Thumbs.db

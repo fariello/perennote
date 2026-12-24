@@ -1,61 +1,87 @@
 # Perennote
 
-Perennote is a self-hosted personal relationship management (PRM) and correspondence studio. It combines a SQLite contact database, lossless Excel (`.xlsx`) import and export, a browser-based card composer with live preview, scheduled email delivery over Gmail SMTP, and automated off-site Git backup.
+Perennote is a self-hosted personal relationship management (PRM) and correspondence studio. Perennote v1.0.0 combines a SQLAlchemy 2.0 and Alembic relational database (SQLite Write-Ahead Logging (WAL) in solo mode), lossless Excel (`.xlsx`) import and export, a compiled React and TypeScript browser studio served by FastAPI, an embedded single-loop async job runner for scheduled email delivery, encrypted credential storage, and automated off-site Git backup.
 
 ## Repository layout
 
-Perennote separates public application code from private personal data so you can keep the software public while storing contacts, correspondence archives, and sender details in a private repository.
+Perennote separates public application code, private personal data, and external encryption keys so you can keep the software public while protecting contacts, correspondence archives, and credentials.
 
 ```mermaid
 flowchart LR
-    Code["perennote (public repo)<br/>WSGI app, CLI, templates, generic assets"] -->|reads PERENNOTE_DATA_DIR| Data["perennote-data (private repo)<br/>profile.json, signature, imports, snapshots, sent, scheduled"]
-    Env["~/.config/perennote/smtp.env<br/>Gmail App Password (chmod 0600)"] -->|runtime secret only| Code
-    Data -->|git push via systemd timer| Remote["Private Git remote (off-site backup)"]
+    Build["Build time only: Node.js + Vite<br/>npm --prefix frontend ci && build"] -->|emits static dist| Code["perennote (public repo)<br/>FastAPI ASGI app, CLI, templates, static dist"]
+    Code -->|reads PERENNOTE_DATA_DIR| Data["perennote-data (private repo)<br/>db, snapshots, sent, scheduled, media"]
+    Key["~/.config/perennote/master.key (chmod 0600)<br/>External AEAD master key"] -->|runtime secret only| Code
+    Data -->|git push via systemd backup timer| Remote["Private Git remote (off-site backup)"]
 ```
 
-- **Public code repository (`perennote`):** Python package, WSGI entrypoint, HTML/CSS/JS studio, generic card templates, generic art assets, deployment scripts, and unit tests. This repository must not contain personal contacts, emails, phone numbers, or signature images.
-- **Private data repository (`perennote-data`):** Your `profile.json`, handwritten signature image, imported workbooks, archived `.eml` files (`sent/` and `scheduled/`), and deterministic SQL snapshots (`snapshots/db-dump.sql`). The live SQLite database (`db/perennote.db` and its WAL files) stays gitignored; backups commit `snapshots/db-dump.sql` instead.
-- **Runtime secret file (`~/.config/perennote/smtp.env`):** Stores `GMAIL_APP_PASSWORD` outside both repositories with permissions `0600`.
+- **Public code repository (`perennote`):** Python package, FastAPI Asynchronous Server Gateway Interface (ASGI) app (`perennote/api.py`), React and TypeScript frontend source (`frontend/`), generic card templates, generic art assets, deployment scripts, and tests. This repository must not contain personal contacts, email addresses, phone numbers, or signature images.
+- **Compiled frontend bundle (`perennote/static/dist/`):** Gitignored static Hypertext Markup Language (HTML), JavaScript, and Cascading Style Sheets (CSS) built from `frontend/` using Node.js and Vite at Continuous Integration (CI) or deploy time. Production servers require zero Node.js runtime once `perennote/static/dist/` is built.
+- **Private data repository (`perennote-data`):** Your `profile.json`, handwritten signature image, imported workbooks, archived `.eml` files (`sent/` and `scheduled/`), local media derivatives (`media/`, excluded from Git backup by default), and deterministic SQL snapshots (`snapshots/db-dump.sql`). The live SQLite database (`db/perennote.db` and its WAL files) stays gitignored; backups commit `snapshots/db-dump.sql` instead.
+- **External master encryption key (`~/.config/perennote/master.key`):** Stores the Authenticated Encryption with Associated Data (AEAD) master key outside both the code repository and the private backup repository with permissions `0600`. Because credentials in `workspace_credentials` are encrypted at rest with this external key, `snapshots/db-dump.sql` never contains plaintext Simple Mail Transfer Protocol (SMTP) passwords or tokens. Back up this key file separately; losing it makes stored encrypted credentials unrecoverable (contacts, history, and drafts remain readable in SQL dumps).
 
 ## Requirements
 
-- Python 3.11 or newer with `sqlite3` (standard library) and `openpyxl`.
-- Optional for production hosting: Apache HTTP Server with `libapache2-mod-wsgi-py3` and user `systemd` timers.
+- **Runtime (solo production and local use):** Python 3.11 or newer with the pinned dependencies in `requirements.txt` (`fastapi`, `uvicorn[standard]`, `sqlalchemy`, `alembic`, `cryptography`, `openpyxl`, `httpx`, `python-multipart`). No Node.js runtime is required on production servers.
+- **Build time (frontend compilation):** Node.js 22 (or 20+) and npm to compile `frontend/` into `perennote/static/dist/`.
+- **Optional for production hosting:** Apache HTTP Server (`mod_proxy`, `mod_proxy_http`, `mod_headers`, `mod_env`, `mod_rewrite`) and user `systemd` services and timers.
 
-## Quick start
+## Quick start (solo mode)
 
-1. Create a private data directory (or clone your private `perennote-data` repository) and restrict permissions:
+1. Install Python dependencies and build the static frontend bundle:
 
    ```sh
-   mkdir -p ~/perennote-data/assets
+   python3 -m pip install -r requirements.txt
+   npm --prefix frontend ci
+   npm --prefix frontend run build
+   ```
+
+2. Create a private data directory (or clone your private `perennote-data` repository) and restrict permissions:
+
+   ```sh
+   mkdir -p ~/perennote-data/assets ~/perennote-data/db
    chmod 700 ~/perennote-data
    cp profile.example.json ~/perennote-data/profile.json
    ```
 
-2. Edit `~/perennote-data/profile.json` with your sender name, email address, default Bcc address, location, footer links, and optional signature PNG path (`assets/signature.png`).
-
-3. Optional: configure a Gmail App Password for sending and scheduling:
+3. Generate an external `0600` master encryption key outside both repositories:
 
    ```sh
    mkdir -p ~/.config/perennote
    chmod 700 ~/.config/perennote
-   printf 'GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx\n' > ~/.config/perennote/smtp.env
-   chmod 600 ~/.config/perennote/smtp.env
+   python3 -c "import os, base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())" > ~/.config/perennote/master.key
+   chmod 600 ~/.config/perennote/master.key
    ```
 
-4. Import an outreach workbook (preserving hyperlinks and cell comments):
+4. Apply database migrations (or upgrade an existing prototype database with `migrate-proto`, described below):
 
    ```sh
-   python3 -m perennote.cli --data-dir ~/perennote-data import-xlsx path/to/contacts.xlsx
+   PERENNOTE_DATA_DIR=~/perennote-data alembic upgrade head
    ```
 
-5. Start the local development server:
+5. Start the solo FastAPI server locally with explicit loopback-only development authentication:
 
    ```sh
-   python3 -m perennote.cli --data-dir ~/perennote-data serve --host 127.0.0.1 --port 8855
+   PERENNOTE_MODE=solo \
+   PERENNOTE_DEV_AUTH=1 \
+   PERENNOTE_DATA_DIR=~/perennote-data \
+   PERENNOTE_MASTER_KEY_FILE=~/.config/perennote/master.key \
+   python3 -m uvicorn perennote.api:create_app_from_env --factory --host 127.0.0.1 --port 8855 --workers 1
    ```
 
-   Open `http://127.0.0.1:8855/` in your browser.
+   Open `http://127.0.0.1:8855/` in your browser. Always run solo mode with `--workers 1` so a single embedded async job runner owns SQLite writes and scheduled email delivery.
+
+## Upgrading from a prototype database
+
+If you have an existing local prototype SQLite database and `profile.json`, migrate them atomically in a single transaction into a fresh v1.0.0 database:
+
+```sh
+python3 -m perennote.cli migrate-proto \
+  --source-db ~/perennote-data/db/perennote-proto.db \
+  --source-profile ~/perennote-data/profile.json \
+  --target-db ~/perennote-data/db/perennote.db
+```
+
+`migrate-proto` refuses to overwrite a non-empty target database unless you pass `--overwrite`. Keep a backup of your prototype database before retiring the prototype stack, because downgrading from v1.0.0 to the prototype schema is not supported.
 
 ## CLI commands
 
@@ -63,40 +89,49 @@ All commands accept `--data-dir <path>` or read the `PERENNOTE_DATA_DIR` environ
 
 | Command | Purpose |
 | --- | --- |
+| `migrate-proto --target-db <file>` | Atomically migrate a prototype SQLite database and `profile.json` into a v1.0.0 database. |
 | `import-xlsx <file> [--overwrite]` | Import `Contacts` and `Directory` sheets into SQLite, preserving cell hyperlinks and comments. |
-| `export-xlsx <file>` | Export current `Contacts` and `Sent History` tables to a styled `.xlsx` workbook. |
-| `dispatch [--dry-run]` | Deliver due scheduled messages from `scheduled_jobs`, refresh the `Date` header at send time, archive each `.eml`, and update the linked contact status. |
-| `backup [--no-push]` | Dump SQLite to `snapshots/db-dump.sql`, commit tracked data changes in the private data repository, and push to the configured remote. |
+| `export-xlsx <file>` | Export current contacts, directory entries, and sent history to a styled `.xlsx` workbook. |
+| `backup [--no-push]` | Dump SQLite to `snapshots/db-dump.sql` (pruning transient `background_jobs` and `generation_jobs` rows and excluding `media/` and `*.key` files by default), commit tracked changes in the private data repository, and push to the configured remote. |
 | `restore [--overwrite]` | Rebuild `db/perennote.db` from `snapshots/db-dump.sql` after a server rebuild. |
-| `serve [--host] [--port]` | Run the local WSGI development server. |
 
-## Production deployment (Apache mod_wsgi and systemd)
+## Production deployment (solo mode: uvicorn, Apache ProxyPass, and systemd)
 
-### Apache mod_wsgi
+Perennote v1.0.0 replaces Apache `mod_wsgi` and the legacy 1-minute `deploy/perennote-dispatcher.timer` with a single-worker `uvicorn` user `systemd` service (`deploy/perennote-web.service`) behind Apache `ProxyPass`.
 
-Run the deployment helper against an existing authenticated Apache virtual host:
+1. Build the static frontend assets (`npm --prefix frontend ci && npm --prefix frontend run build`) on the build host or deployment checkout so `perennote/static/dist/` is present. No Node.js process runs at serving time.
 
-```sh
-sudo deploy/setup_apache_perennote.sh \
-  --vhost /etc/apache2/sites-available/your-site.conf \
-  --data-dir /path/to/perennote-data \
-  --mount /internal/perennote
-```
+2. Install and start `deploy/perennote-web.service` and `deploy/perennote-backup.timer` under `~/.config/systemd/user/`. Adjust `WorkingDirectory`, `PERENNOTE_DATA_DIR`, and `PERENNOTE_MASTER_KEY_FILE` in the unit files if your paths differ from `~/perennote`, `~/perennote-data`, and `~/.config/perennote/master.key`.
 
-The script backs up the virtual host configuration, mounts `wsgi.py` under a dedicated daemon process owned by the data directory owner, sets `PERENNOTE_DATA_DIR` on the location, runs `apache2ctl configtest`, and reloads Apache.
+   ```sh
+   mkdir -p ~/.config/systemd/user
+   cp deploy/perennote-web.service deploy/perennote-backup.service deploy/perennote-backup.timer ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now perennote-web.service perennote-backup.timer
+   ```
 
-### User systemd timers
+   `deploy/perennote-web.service` binds `uvicorn` to a Unix domain socket inside a restricted `RuntimeDirectory` (`0750`, no world permissions) with `--workers 1` and `PERENNOTE_MODE=solo`. Enable lingering (`loginctl enable-linger "$USER"`) so user services stay active when you are not logged in.
 
-Install the dispatcher timer (every minute) and backup timer (daily) under `~/.config/systemd/user/`. Adjust `WorkingDirectory` and `PERENNOTE_DATA_DIR` in the two `.service` files if your repositories live outside `~/perennote` and `~/perennote-data`.
+3. Retire the legacy dispatcher timer if you previously installed the prototype:
 
-```sh
-mkdir -p ~/.config/systemd/user
-cp deploy/perennote-*.service deploy/perennote-*.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now perennote-dispatcher.timer perennote-backup.timer
-```
+   ```sh
+   systemctl --user disable --now perennote-dispatcher.timer perennote-dispatcher.service
+   ```
 
-Enable lingering (`loginctl enable-linger "$USER"`) if timers must run when you are not logged in.
+   The embedded single-loop async job runner inside `perennote-web.service` handles scheduled email dispatch and startup recovery of stale `sending` jobs (`stale_review_required`) without cross-process SQLite contention.
+
+4. Configure Apache `ProxyPass` on your authenticated virtual host (for example behind `auth_openidc`):
+
+   ```sh
+   sudo deploy/setup_apache_perennote.sh \
+     --vhost /etc/apache2/sites-available/your-site.conf \
+     --socket "/run/user/$(id -u)/perennote/perennote.sock" \
+     --mount /internal/perennote
+   ```
+
+   The helper backs up the virtual host configuration, replaces any legacy `mod_wsgi` block idempotently, enables `ProxyPass` with `flushpackets=on` for Server-Sent Events (SSE), unsets untrusted `X-Forwarded-User` headers before forwarding non-empty `REMOTE_USER`, allows `PUT` and `PATCH`, raises `LimitRequestBody` to 25 MB, validates with `apache2ctl configtest`, and reloads Apache.
+
+5. Daily off-site backup (`deploy/perennote-backup.timer`) runs `perennote backup`. It validates that every row in `workspace_credentials` is encrypted, prunes transient `background_jobs` and `generation_jobs` rows from the snapshot copy (while keeping their table definitions intact for restore), and excludes `media/` and all `*.key` files from Git staging by default.
 
 ## Disaster recovery
 
@@ -108,9 +143,16 @@ chmod 700 ~/perennote-data
 python3 -m perennote.cli --data-dir ~/perennote-data restore
 ```
 
+Restore your external `~/.config/perennote/master.key` (`chmod 600`) from your separate key backup, or re-enter your SMTP credentials if you generate a new master key.
+
 ## Running tests
 
+Build the frontend first so Playwright UI tests exercise the compiled bundle:
+
 ```sh
+npm --prefix frontend ci
+npm --prefix frontend exec tsc -- -p frontend/tsconfig.json --noEmit
+npm --prefix frontend run build
 python3 -m unittest discover -s tests -v
 ```
 
