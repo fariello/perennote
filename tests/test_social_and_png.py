@@ -1422,6 +1422,138 @@ class TestLinkedInAndSocialApi(unittest.TestCase):
             )
             self.assertEqual(unconfirmed.status_code, 422)
 
+            # Whitespace-only LinkedIn caption is refused with HTTP 422
+            blank_caption = client.post(
+                "/api/social/linkedin/publish",
+                json={
+                    "card_draft_id": self.seed_a["draft_id"],
+                    "caption": "   \t\n  ",
+                    "confirm_publish": True,
+                },
+                headers=_csrf_headers(workspace_id="ws-alpha"),
+            )
+            self.assertEqual(blank_caption.status_code, 422)
+
+            # Non-PNG media assets (e.g. .eml archive) are refused on LinkedIn publish and Share Assist log
+            with open_workspace_session(self.engine, "ws-alpha") as sess:
+                eml_asset_id = new_id()
+                now = utc_now()
+                sess.add(
+                    MediaAsset(
+                        id=eml_asset_id,
+                        workspace_id="ws-alpha",
+                        asset_kind="eml_archive",
+                        blob_key=f"eml/{eml_asset_id}.eml",
+                        content_type="message/rfc822",
+                        byte_size=12,
+                        sha256="2" * 64,
+                        original_filename="archived.eml",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                sess.commit()
+
+            bad_li_asset = client.post(
+                "/api/social/linkedin/publish",
+                json={
+                    "card_draft_id": self.seed_a["draft_id"],
+                    "media_asset_id": eml_asset_id,
+                    "caption": "Should refuse non-PNG asset",
+                    "confirm_publish": True,
+                },
+                headers=_csrf_headers(workspace_id="ws-alpha"),
+            )
+            self.assertEqual(bad_li_asset.status_code, 422)
+
+            bad_sa_asset = client.post(
+                "/api/share-assist/log",
+                json={
+                    "card_draft_id": self.seed_a["draft_id"],
+                    "media_asset_id": eml_asset_id,
+                    "platform": "sms",
+                    "caption": "Should refuse non-PNG asset",
+                },
+                headers=_csrf_headers(workspace_id="ws-alpha"),
+            )
+            self.assertEqual(bad_sa_asset.status_code, 422)
+
+    def test_linkedin_publish_timeout_marks_social_post_failed_not_queued(self) -> None:
+        class _HangingLinkedInAdapter(social_mod.SocialPublisherAdapter):
+            provider_id = social_mod.LINKEDIN_PROVIDER_ID
+
+            def build_authorize_url(self, *, state: str, code_challenge: str, redirect_uri: str, scope: str | None = None) -> str:
+                return "https://www.linkedin.com/oauth/v2/authorization"
+
+            async def exchange_code(self, *, code: str, code_verifier: str, redirect_uri: str) -> social_mod.OAuthTokenBundle:
+                return social_mod.OAuthTokenBundle(access_token="tok", member_urn="urn:li:person:hang")
+
+            async def publish_post(
+                self,
+                *,
+                token: social_mod.OAuthTokenBundle,
+                caption: str,
+                image_bytes: bytes | None = None,
+                visibility: str = "connections",
+                alt_text: str = "",
+            ) -> social_mod.SocialPublishResult:
+                await asyncio.sleep(10.0)
+                return social_mod.SocialPublishResult(provider_id="linkedin", external_post_id="never")
+
+            async def disconnect(self, *, token: social_mod.OAuthTokenBundle | None = None) -> None:
+                return None
+
+        registry = social_mod.SocialAdapterRegistry()
+        registry.register(_HangingLinkedInAdapter())
+        app = api_mod.create_app(
+            engine=self.engine,
+            data_dir=self.tmp_path / "data",
+            media_store=self.media_store,
+            auth_adapter=_HeaderWorkspaceAuthAdapter(default_ws=self.seed_a["workspace_id"]),
+            start_embedded_worker=False,
+            key_ring=self.key_ring,
+            perennote_mode="solo",
+            linkedin_config=self.li_config,
+            social_registry=registry,
+        )
+
+        with open_workspace_session(self.engine, "ws-alpha") as sess:
+            social_mod.store_linkedin_tokens(
+                sess,
+                social_mod.OAuthTokenBundle(
+                    access_token="li-timeout-secret-token",
+                    member_urn="urn:li:person:hang",
+                ),
+                key_ring=self.key_ring,
+            )
+            sess.commit()
+
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/social/linkedin/publish",
+                json={
+                    "card_draft_id": self.seed_a["draft_id"],
+                    "caption": "Timeout regression test",
+                    "visibility": "connections",
+                    "confirm_publish": True,
+                    "timeout_seconds": 1,
+                },
+                headers=_csrf_headers(workspace_id="ws-alpha"),
+            )
+            self.assertEqual(resp.status_code, 201, resp.text)
+            job_id = resp.json()["job"]["id"]
+            post_id = resp.json()["social_post"]["id"]
+
+            asyncio.run(app.state.job_runner.run_once())
+
+            with open_workspace_session(self.engine, "ws-alpha") as sess:
+                bg_row = sess.scalars(select(BackgroundJob).where(BackgroundJob.id == job_id)).one()
+                post_row = sess.scalars(select(SocialPost).where(SocialPost.id == post_id)).one()
+                self.assertEqual(bg_row.status, "timed_out")
+                self.assertEqual(post_row.status, "failed")
+                self.assertIn("timed out", post_row.error.lower())
+                self.assertNotIn("li-timeout-secret-token", post_row.error)
+
 
 # ---------------------------------------------------------------------------
 # V-04: Playwright UI test for the accessible Social & Share Assist drawer
@@ -1557,7 +1689,8 @@ class TestSocialShareDrawerUI(unittest.TestCase):
                         page.locator("#shareAssistLogConfirmation").inner_text(),
                     )
 
-                    # 4. LinkedIn official publish requires explicit confirmation checkbox
+                    # 4. LinkedIn official publish requires explicit confirmation checkbox;
+                    # switching Share Assist platform tabs must not wipe confirmation state.
                     self.assertIn(
                         "Connected: Synthetic UI Member",
                         page.locator("#linkedinConnectionBadge").inner_text(),
@@ -1566,6 +1699,9 @@ class TestSocialShareDrawerUI(unittest.TestCase):
                     self.assertTrue(pub_btn.is_disabled())
                     page.check("#linkedinConfirmCheckbox")
                     self.assertFalse(pub_btn.is_disabled())
+                    page.click("#sharePlatformTab-sms")
+                    self.assertTrue(page.locator("#linkedinConfirmCheckbox").is_checked())
+                    self.assertTrue(page.locator("#shareAssistLogConfirmation").is_visible())
                     page.click("#publishLinkedInBtn")
                     page.wait_for_function(
                         """() => {
@@ -1575,7 +1711,13 @@ class TestSocialShareDrawerUI(unittest.TestCase):
                         timeout=15000,
                     )
 
-                    # 5. Escape closes the accessible drawer
+                    # 5. Escape closes the accessible drawer, and switching to a fresh unsaved draft clears stale PNG
+                    page.keyboard.press("Escape")
+                    drawer.wait_for(state="hidden", timeout=5000)
+                    page.click("#newAdHocDraftBtn")
+                    page.click("#openSocialShareDrawerBtn")
+                    drawer.wait_for(state="visible")
+                    self.assertEqual(page.locator("#renderedPngPreviewImg").count(), 0)
                     page.keyboard.press("Escape")
                     drawer.wait_for(state="hidden", timeout=5000)
                 finally:

@@ -158,7 +158,9 @@ def discover_chromium_executable(explicit_path: str | Path | None = None) -> Pat
         if cache_root.is_dir():
             for pattern in (
                 "chromium-*/chrome-linux*/chrome",
+                "chromium_headless_shell-*/chrome-linux*/headless_shell",
                 "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
+                "chromium_headless_shell-*/chrome-mac*/chrome-headless-shell",
             ):
                 for found in sorted(cache_root.glob(pattern), reverse=True):
                     candidates.append(found)
@@ -552,6 +554,7 @@ class IsolatedPngRenderer:
 
         async def _do_render() -> bytes:
             nonlocal ctx, pw_cm
+            pw_timeout_ms = max(500, int(timeout_seconds * 1000))
             pw_cm = async_playwright()
             pw = await pw_cm.start()
             try:
@@ -563,6 +566,7 @@ class IsolatedPngRenderer:
                     java_script_enabled=False,
                     viewport={"width": width, "height": height},
                     device_scale_factor=1,
+                    timeout=pw_timeout_ms,
                     args=list(_ISOLATION_CHROMIUM_ARGS),
                 )
 
@@ -575,22 +579,23 @@ class IsolatedPngRenderer:
 
                 await ctx.route("**/*", _abort_external)
                 page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                await page.set_content(secured_html, wait_until="load")
+                await page.set_content(secured_html, wait_until="load", timeout=pw_timeout_ms)
                 return bytes(
                     await page.screenshot(
                         type="png",
                         clip={"x": 0, "y": 0, "width": width, "height": height},
+                        timeout=pw_timeout_ms,
                     )
                 )
             finally:
                 if ctx is not None:
                     try:
-                        await ctx.close()
+                        await asyncio.wait_for(ctx.close(), timeout=2.0)
                     except Exception:
                         pass
                     ctx = None
                 try:
-                    await pw.stop()
+                    await asyncio.wait_for(pw.stop(), timeout=2.0)
                 except Exception:
                     pass
 

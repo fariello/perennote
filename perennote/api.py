@@ -5175,6 +5175,14 @@ def create_app(
             ).first()
             if asset is None:
                 raise HTTPException(status_code=404, detail="Media asset not found.")
+            if (
+                asset.asset_kind != png_renderer_mod.PNG_RENDER_ASSET_KIND
+                and (asset.content_type or "").lower() != "image/png"
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Share Assist media_asset_id must reference a rendered PNG asset.",
+                )
 
         recipient_ids: list[str] = []
         if payload.recipient_person_ids:
@@ -5428,6 +5436,13 @@ def create_app(
                 detail="LinkedIn account is not connected for this workspace.",
             )
 
+        clean_caption = payload.caption.strip()
+        if not clean_caption:
+            raise HTTPException(
+                status_code=422,
+                detail="LinkedIn post caption must not be empty.",
+            )
+
         draft = session.scalars(
             select(CardDraft).where(CardDraft.id == payload.card_draft_id)
         ).first()
@@ -5440,6 +5455,14 @@ def create_app(
             ).first()
             if asset is None:
                 raise HTTPException(status_code=404, detail="Media asset not found.")
+            if (
+                asset.asset_kind != png_renderer_mod.PNG_RENDER_ASSET_KIND
+                or (asset.content_type or "").lower() != "image/png"
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="LinkedIn publish media_asset_id must reference a rendered PNG asset.",
+                )
 
         recipient_ids: list[str] = []
         if payload.recipient_person_ids:

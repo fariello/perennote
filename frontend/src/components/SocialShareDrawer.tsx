@@ -66,6 +66,7 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
   const [selectedPlatform, setSelectedPlatform] =
     useState<ShareAssistPlatform>("facebook_personal");
   const [captionText, setCaptionText] = useState("");
+  const [captionDirty, setCaptionDirty] = useState(false);
   const [logBusy, setLogBusy] = useState(false);
   const [logConfirmation, setLogConfirmation] = useState("");
 
@@ -87,6 +88,22 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const pngEventSourceRef = useRef<EventSource | null>(null);
   const linkedinEventSourceRef = useRef<EventSource | null>(null);
+  const selectedPlatformRef = useRef<ShareAssistPlatform>(selectedPlatform);
+  const captionDirtyRef = useRef<boolean>(captionDirty);
+  const prevDraftIdRef = useRef<string | null>(draftId);
+  const renderedPngRef = useRef<PngRenderResult | null>(renderedPng);
+
+  useEffect(() => {
+    selectedPlatformRef.current = selectedPlatform;
+  }, [selectedPlatform]);
+
+  useEffect(() => {
+    captionDirtyRef.current = captionDirty;
+  }, [captionDirty]);
+
+  useEffect(() => {
+    renderedPngRef.current = renderedPng;
+  }, [renderedPng]);
 
   const closePngStream = useCallback(() => {
     if (pngEventSourceRef.current) {
@@ -103,8 +120,27 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
   }, []);
 
   useEffect(() => {
+    const prev = prevDraftIdRef.current;
+    prevDraftIdRef.current = draftId;
     setResolvedDraftId(draftId);
-  }, [draftId]);
+    // When switching to a different draft (or resetting to a new unsaved draft),
+    // clear stale PNG render / Share Assist / LinkedIn state from the prior draft.
+    if (prev !== draftId && (prev !== null || draftId === null)) {
+      closePngStream();
+      closeLinkedinStream();
+      setRenderedPng(null);
+      setRenderStatus("");
+      setRenderError(null);
+      setRenderBusy(false);
+      setShareAssist(null);
+      setCaptionText("");
+      setCaptionDirty(false);
+      setLogConfirmation("");
+      setLinkedinProgress("");
+      setLinkedinError(null);
+      setLinkedinConfirmChecked(false);
+    }
+  }, [draftId, closePngStream, closeLinkedinStream]);
 
   useEffect(() => {
     return () => {
@@ -149,6 +185,7 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
       activeId: string | null,
       omitFooter: boolean,
       pngAssetId?: string | null,
+      opts?: { preserveDirtyCaption?: boolean },
     ) => {
       try {
         const liRes = await apiClient.getLinkedInStatus(activeId);
@@ -173,7 +210,10 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
           media_asset_id: pngAssetId || undefined,
         });
         setShareAssist(assist);
-        setCaptionText(assist.captions[selectedPlatform] || "");
+        if (!opts?.preserveDirtyCaption || !captionDirtyRef.current) {
+          setCaptionText(assist.captions[selectedPlatformRef.current] || "");
+          setCaptionDirty(false);
+        }
       } catch (err) {
         const msg =
           err instanceof ApiError
@@ -182,10 +222,10 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
         setLiveAnnouncement(msg);
       }
     },
-    [selectedPlatform],
+    [],
   );
 
-  // Load Share Assist & LinkedIn status whenever drawer opens or omitPrivateFooter changes
+  // Load Share Assist & LinkedIn status whenever drawer opens, draft changes, or omitPrivateFooter changes
   useEffect(() => {
     if (!open) {
       return;
@@ -193,16 +233,17 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
     setLogConfirmation("");
     setLinkedinError(null);
     setLinkedinConfirmChecked(false);
-    void loadShareAssistAndLinkedIn(
-      resolvedDraftId,
-      omitPrivateFooter,
-      renderedPng?.media_asset_id || null,
-    );
-  }, [open, resolvedDraftId, omitPrivateFooter, renderedPng?.media_asset_id, loadShareAssistAndLinkedIn]);
+    const matchingPngId =
+      renderedPngRef.current && renderedPngRef.current.card_draft_id === resolvedDraftId
+        ? renderedPngRef.current.media_asset_id
+        : null;
+    void loadShareAssistAndLinkedIn(resolvedDraftId, omitPrivateFooter, matchingPngId);
+  }, [open, resolvedDraftId, omitPrivateFooter, loadShareAssistAndLinkedIn]);
 
   // Update editable caption when user switches Share Assist platform
   const handleSelectPlatform = (platform: ShareAssistPlatform) => {
     setSelectedPlatform(platform);
+    setCaptionDirty(false);
     if (shareAssist && shareAssist.captions[platform] !== undefined) {
       setCaptionText(shareAssist.captions[platform]);
     }
@@ -262,7 +303,9 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
             setLiveAnnouncement(
               `Card PNG rendered at ${res.width} by ${res.height} pixels.`,
             );
-            await loadShareAssistAndLinkedIn(activeId, omitPrivateFooter, res.media_asset_id);
+            await loadShareAssistAndLinkedIn(activeId, omitPrivateFooter, res.media_asset_id, {
+              preserveDirtyCaption: true,
+            });
           } else {
             const errText =
               finalSnap.error ||
@@ -330,7 +373,11 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
   };
 
   const activePngAssetId =
-    renderedPng?.media_asset_id || shareAssist?.png_media_asset_id || null;
+    (renderedPng && renderedPng.card_draft_id === resolvedDraftId
+      ? renderedPng.media_asset_id
+      : null) ||
+    shareAssist?.png_media_asset_id ||
+    null;
   const activePngDownloadUrl = activePngAssetId
     ? resolveApiUrl(`api/png-renders/${encodeURIComponent(activePngAssetId)}`)
     : null;
@@ -796,7 +843,10 @@ export const SocialShareDrawer: React.FC<SocialShareDrawerProps> = ({
               id="shareAssistCaptionTextarea"
               rows={5}
               value={captionText}
-              onChange={(e) => setCaptionText(e.target.value)}
+              onChange={(e) => {
+                setCaptionText(e.target.value);
+                setCaptionDirty(true);
+              }}
               placeholder="Write or tailor your share caption..."
             />
           </div>

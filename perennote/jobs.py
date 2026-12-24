@@ -1533,6 +1533,20 @@ def build_linkedin_publish_handler(
                 "image_urn": publish_result.image_urn,
                 "interaction_id": interaction.id if interaction is not None else None,
             }
+        except asyncio.CancelledError:
+            session.rollback()
+            post_row = session.scalars(
+                select(SocialPost).where(SocialPost.id == social_post_id)
+            ).first()
+            if post_row is not None and post_row.status == "queued":
+                post_row.status = "failed"
+                post_row.error = redact_social_error(
+                    f"LinkedIn publish job timed out or was cancelled (limit {job.timeout_seconds}s).",
+                    secrets_to_scrub=secrets_to_scrub,
+                )
+                post_row.updated_at = utc_now()
+                session.commit()
+            raise
         except Exception as exc:
             redacted = redact_social_error(str(exc), secrets_to_scrub=secrets_to_scrub)
             session.rollback()
