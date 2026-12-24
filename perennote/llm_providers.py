@@ -776,7 +776,9 @@ class LocalCLILLMProvider(LLMProviderAdapter):
             )
 
             async def _communicate_capped() -> tuple[bytes, bool, bool, int]:
-                if proc.stdin is not None:
+                async def _write_stdin() -> None:
+                    if proc.stdin is None:
+                        return
                     try:
                         if stdin_bytes:
                             proc.stdin.write(stdin_bytes)
@@ -789,6 +791,7 @@ class LocalCLILLMProvider(LLMProviderAdapter):
                         except Exception:
                             pass
 
+                stdin_task = asyncio.create_task(_write_stdin())
                 stdout_task = asyncio.create_task(
                     _read_stream_capped(
                         proc.stdout,
@@ -807,20 +810,29 @@ class LocalCLILLMProvider(LLMProviderAdapter):
                     stdout_bytes, stdout_overflow = await stdout_task
                     if stdout_overflow:
                         _kill_process_group(proc)
+                        stdin_task.cancel()
                         stderr_task.cancel()
-                        try:
-                            await stderr_task
-                        except asyncio.CancelledError:
-                            pass
+                        for t in (stdin_task, stderr_task):
+                            try:
+                                await t
+                            except asyncio.CancelledError:
+                                pass
                         await proc.wait()
                         return stdout_bytes, True, False, int(proc.returncode or -9)
+                    await stdin_task
                     _stderr_bytes, stderr_overflow = await stderr_task
                     rc = await proc.wait()
                     return stdout_bytes, False, stderr_overflow, int(rc)
                 except asyncio.CancelledError:
+                    stdin_task.cancel()
                     stdout_task.cancel()
                     stderr_task.cancel()
                     _kill_process_group(proc)
+                    for t in (stdin_task, stdout_task, stderr_task):
+                        try:
+                            await t
+                        except asyncio.CancelledError:
+                            pass
                     try:
                         await proc.wait()
                     except Exception:

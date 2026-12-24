@@ -42,7 +42,9 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -407,6 +409,107 @@ class TestNetGuard(unittest.TestCase):
         self.assertEqual(req2.headers["host"], "v6.public.test")
         self.assertEqual(req2.extensions.get("sni_hostname"), "v6.public.test")
 
+    def test_pinned_tls_verifies_sni_and_blocks_cross_sni_keepalive_reuse(self) -> None:
+        """Real TLS server test proving SNI/hostname verification and zero cross-SNI pool reuse."""
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl binary not available for synthetic TLS cert generation")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cert = td_path / "cert.pem"
+            key = td_path / "key.pem"
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    str(key),
+                    "-out",
+                    str(cert),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=pinned.example.test",
+                    "-addext",
+                    "subjectAltName=DNS:pinned.example.test",
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            seen_snis: list[str | None] = []
+            seen_hosts: list[str] = []
+            srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            srv_ctx.load_cert_chain(str(cert), str(key))
+
+            def _sni_cb(_sock: Any, server_name: str | None, _ctx: Any) -> None:
+                seen_snis.append(server_name)
+
+            srv_ctx.sni_callback = _sni_cb
+
+            lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            lsock.bind(("127.0.0.1", 0))
+            port = lsock.getsockname()[1]
+            lsock.listen(5)
+
+            def _serve() -> None:
+                try:
+                    for _ in range(2):
+                        lsock.settimeout(5.0)
+                        conn, _ = lsock.accept()
+                        try:
+                            with srv_ctx.wrap_socket(conn, server_side=True) as tls:
+                                raw = tls.recv(4096).decode("latin1")
+                                for line in raw.splitlines():
+                                    if line.lower().startswith("host:"):
+                                        seen_hosts.append(line.split(":", 1)[1].strip())
+                                # Intentionally keep-alive (no Connection: close) to prove the client
+                                # does not reuse this TLS socket for a different SNI hostname.
+                                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                        except ssl.SSLError:
+                            pass
+                except OSError:
+                    pass
+                finally:
+                    lsock.close()
+
+            srv_thread = threading.Thread(target=_serve, daemon=True)
+            srv_thread.start()
+
+            cli_ctx = ssl.create_default_context(cafile=str(cert))
+            resolver = _fake_resolver(
+                {
+                    "pinned.example.test": [(socket.AF_INET, "127.0.0.1")],
+                    "wrong.example.test": [(socket.AF_INET, "127.0.0.1")],
+                }
+            )
+
+            async def _run() -> None:
+                async with ng_mod.create_pinned_async_client(
+                    mode="solo",
+                    require_public=False,
+                    resolver=resolver,
+                    verify=cli_ctx,
+                ) as client:
+                    resp = await client.get(f"https://pinned.example.test:{port}/ok")
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertEqual(resp.text, "OK")
+                    with self.assertRaises(httpx.ConnectError):
+                        await client.get(f"https://wrong.example.test:{port}/bad")
+
+            try:
+                asyncio.run(_run())
+            finally:
+                srv_thread.join(timeout=5.0)
+
+            self.assertEqual(seen_snis[:2], ["pinned.example.test", "wrong.example.test"])
+            self.assertEqual(seen_hosts, [f"pinned.example.test:{port}"])
+
 
 # ---------------------------------------------------------------------------
 # 2. llm_providers CLI sandboxing, HTTP drivers, validation, and redaction
@@ -651,6 +754,33 @@ sys.exit(2)
             self.assertNotIn("RAW_STDERR_ECHO", err_msg)
             self.assertNotIn("RAW_STDOUT_ECHO", err_msg)
             self.assertNotIn("sk-secret-token", err_msg)
+
+            # Large prompt (>80 KB) + noisy stderr (>80 KB) before draining stdin must not deadlock.
+            large_script = _write_mock_cli_script(
+                base / "large-noisy.py",
+                f"""
+import sys
+sys.stderr.write("N" * (80 * 1024))
+sys.stderr.flush()
+_ = sys.stdin.read()
+sys.stdout.write({_sample_variants_json()!r})
+sys.stdout.flush()
+""",
+            )
+            large_ctx = llm_mod.GenerationPromptContext(
+                recipient_name="Jordan Ellis",
+                writing_style_md="S" * (90 * 1024),
+                include_writing_style=True,
+            )
+            large_provider = llm_mod.LocalCLILLMProvider(
+                driver_type="claude",
+                mode="solo",
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                executable_override=large_script,
+                max_stderr_bytes=4096,
+            )
+            variants = asyncio.run(large_provider.generate_variants(large_ctx, timeout_seconds=5.0))
+            self.assertEqual(len(variants), 2)
 
     def test_strict_json_schema_validation_rejects_malformed_and_out_of_range(self) -> None:
         bad_payloads = [
@@ -1189,7 +1319,7 @@ class TestLLMAPIAndJobs(unittest.TestCase):
                 self.assertEqual(r_exp_sg.status_code, 200)
                 self.assertIn("Override style for solo Alex.", r_exp_sg.text)
 
-                # Oversized Markdown upload rejected with HTTP 413.
+                # Oversized Markdown upload and PATCH /api/workspace writing_style_md rejected with HTTP 413.
                 oversized = b"x" * (api_mod.MAX_WRITING_STYLE_BYTES + 10)
                 r_big = client.post(
                     "/api/writing-style/import",
@@ -1197,6 +1327,12 @@ class TestLLMAPIAndJobs(unittest.TestCase):
                     files={"file": ("big.md", oversized, "text/markdown")},
                 )
                 self.assertEqual(r_big.status_code, 413)
+                r_big_ws = client.patch(
+                    "/api/workspace",
+                    headers=self._headers("ws-a"),
+                    json={"writing_style_md": oversized.decode("ascii")},
+                )
+                self.assertEqual(r_big_ws.status_code, 413)
 
                 # Create two backends: one succeeding, one failing (to test redacted SSE error).
                 r_ok_b = client.post(

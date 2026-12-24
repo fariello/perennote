@@ -370,8 +370,12 @@ class PinnedAsyncHTTPTransport(httpx.AsyncBaseTransport):
         self._require_public = require_public
         self._resolver = resolver
         self._owns_inner = inner_transport is None
+        # Disable keep-alive pooling on the internal transport so httpcore never
+        # reuses a pooled TLS socket across different SNI hostnames sharing one IP
+        # or across DNS re-resolutions.
         self._inner: httpx.AsyncBaseTransport = inner_transport or httpx.AsyncHTTPTransport(
-            verify=verify
+            verify=verify,
+            limits=httpx.Limits(max_keepalive_connections=0),
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:

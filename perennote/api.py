@@ -1423,6 +1423,12 @@ def create_app(
         if ws is None:
             raise HTTPException(status_code=404, detail="Workspace not found.")
         updates = payload.model_dump(exclude_unset=True)
+        if "writing_style_md" in updates and updates["writing_style_md"] is not None:
+            if len(str(updates["writing_style_md"]).encode("utf-8")) > MAX_WRITING_STYLE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Writing-style profile exceeds maximum size ({MAX_WRITING_STYLE_BYTES} bytes).",
+                )
         for field_name, val in updates.items():
             setattr(ws, field_name, val)
         ws.updated_at = utc_now()
@@ -4778,8 +4784,12 @@ def create_app(
             return {"ok": True, "draft": _serialize_draft(draft), "variant": chosen}
 
         # No existing draft specified: create a new editable card_draft for the target.
-        person_id = payload.person_id or req_data.get("person_id")
-        household_id = payload.household_id or req_data.get("household_id")
+        if payload.person_id or payload.household_id:
+            person_id = payload.person_id
+            household_id = payload.household_id
+        else:
+            person_id = req_data.get("person_id")
+            household_id = req_data.get("household_id")
         _validate_xor_target(person_id, household_id)
 
         if person_id:
