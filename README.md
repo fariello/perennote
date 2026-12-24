@@ -145,6 +145,108 @@ python3 -m perennote.cli --data-dir ~/perennote-data restore
 
 Restore your external `~/.config/perennote/master.key` (`chmod 600`) from your separate key backup, or re-enter your SMTP credentials if you generate a new master key.
 
+## Invited hosted multi-tenant mode
+
+Perennote v1.0.0 supports an optional invited multi-tenant deployment mode (`PERENNOTE_MODE=hosted`) designed for small, trusted groups of invited users. Hosted mode isolates tenant rows with PostgreSQL forced Row-Level Security (RLS), stores private per-workspace media and `.eml` archives in an S3-compatible object store, authenticates users through generic OpenID Connect (OIDC) or Google Sign-In with invite-only registration, runs background jobs in a standalone `perennote-worker` process, and enforces persistent per-workspace rate caps.
+
+```mermaid
+flowchart LR
+    Browser["Browser (OIDC + Signed Cookie + CSRF)"] --> Web["FastAPI Web Tier (PERENNOTE_MODE=hosted)<br/>DB role: perennote_web (non-owner, NOBYPASSRLS)"]
+    Web --> PG["PostgreSQL (FORCE ROW LEVEL SECURITY)<br/>22 tenant tables + rate limits"]
+    Web --> S3["Private S3 / Cloudflare R2 / MinIO<br/>prefix/workspaces/{workspace_id}/..."]
+    Worker["Standalone perennote-worker<br/>FOR UPDATE SKIP LOCKED"] --> PG
+    Worker --> S3
+    Worker --> Mail["Gmail OAuth (gmail.send) or<br/>IP-pinned TLS SMTP (ports 465/587/2525)"]
+```
+
+### Hosted mode security defaults
+
+When `PERENNOTE_MODE=hosted` is active, Perennote fails closed on solo-only mechanisms:
+
+- `ReverseProxyAuthAdapter` and `LocalDevAuthAdapter` are disabled; `X-Forwarded-User` headers are never trusted.
+- Local Command-Line Interface (CLI) Large Language Model (LLM) drivers (`agy`, `opencode`, `kiro-cli`, `claude`, `codex`) and solo-only Markdown writing-style import/export return HTTP 403.
+- The embedded solo web-process job loop is disabled inside FastAPI `lifespan`; run one or more standalone `perennote-worker` processes instead.
+- Outbound HTTP LLM endpoints and workspace SMTP hosts are checked by `perennote/net_guard.py`, which blocks loopback, link-local, RFC 1918 private, Carrier-Grade NAT (CGNAT), cloud metadata, and IPv4-mapped IPv6 targets, enforces SMTP port allowlists (`465`, `587`, `2525` unless overridden via `PERENNOTE_ALLOWED_SMTP_PORTS`), pins connections to the validated IP address with full Transport Layer Security (TLS) hostname verification, and refuses plaintext SMTP downgrades.
+
+### 1. Install hosted dependencies
+
+Install the exact pinned hosted runtime dependencies (including `psycopg[binary]` and `boto3`), keeping solo `requirements.txt` free of hosted-only packages:
+
+```sh
+python3 -m pip install -r requirements-hosted.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
+### 2. Provision PostgreSQL roles and apply forced RLS migrations
+
+Separate three PostgreSQL roles so the FastAPI web tier runs as a non-owner, non-superuser, `NOBYPASSRLS` role while migrations and cross-workspace job claiming stay isolated:
+
+1. `perennote_migrator` (`NOSUPERUSER`, `NOBYPASSRLS`, owns the database and schema): runs `alembic upgrade head`.
+2. `perennote_worker` (`NOSUPERUSER`, `BYPASSRLS`): runs `perennote-worker` to claim rows across workspaces via `FOR UPDATE SKIP LOCKED`, then opens a `WorkspaceScopedSession` binding `app.workspace_id` for every job.
+3. `perennote_web` (`NOSUPERUSER`, `NOBYPASSRLS`, non-owner of tables): runs the FastAPI web server. Every workspace request executes `SELECT set_config('app.workspace_id', :wid, true)` inside the transaction, and PostgreSQL `FORCE ROW LEVEL SECURITY` fails closed on all 22 tenant-scoped domain tables (plus hosted rate-limit tables) if `app.workspace_id` is unset or mismatched.
+
+Generate the role-setup SQL template with `perennote/migrations/pg_roles.py`, replace the placeholder passwords, execute it as a cluster administrator, and then run Alembic as `perennote_migrator`:
+
+```sh
+python3 -c "from perennote.migrations.pg_roles import render_postgres_role_setup_sql; print(render_postgres_role_setup_sql('perennote'))"
+PERENNOTE_DATABASE_URL="postgresql+psycopg://perennote_migrator:PASSWORD@db.example.internal:5432/perennote" \
+  alembic upgrade head
+```
+
+### 3. Configure external master-key custody
+
+Provide an external 256-bit Authenticated Encryption with Associated Data (AEAD) master key ring via `PERENNOTE_MASTER_KEY_FILE` (permissions `0600`, stored outside code and database backups) or secret-manager-injected `PERENNOTE_MASTER_KEYS` (`v1:<base64>,v2:<base64>` with `PERENNOTE_MASTER_KEY_VERSION=v2` for rotation). Never store master keys inside PostgreSQL or the S3 bucket.
+
+### 4. Hosted environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `PERENNOTE_MODE` | Set to `hosted` to enable hosted multi-tenant mode. |
+| `PERENNOTE_DATABASE_URL` | PostgreSQL SQLAlchemy URL (`postgresql+psycopg://...`). Use `perennote_web` for web processes and `perennote_worker` for worker processes. |
+| `PERENNOTE_MASTER_KEY_FILE` / `PERENNOTE_MASTER_KEYS` | External AEAD master key ring protecting `workspace_credentials`. |
+| `PERENNOTE_SESSION_SECRET` | High-entropy HMAC signing secret (at least 32 random bytes) for HTTP-only `Secure` `SameSite=Lax` session and pre-login cookies. |
+| `PERENNOTE_OIDC_ISSUER` | OIDC issuer URL (for example `https://accounts.google.com`). |
+| `PERENNOTE_OIDC_CLIENT_ID`, `PERENNOTE_OIDC_CLIENT_SECRET` | OIDC client credentials. |
+| `PERENNOTE_OIDC_REDIRECT_URI` | Exact operator-configured HTTPS callback URL (`https://app.example.com/api/auth/callback`). |
+| `PERENNOTE_ALLOWED_EMAILS`, `PERENNOTE_ADMIN_EMAILS` | Comma-separated lowercase allowlists for invited registration and instance administrators (`/api/admin/invites`, `/api/admin/quotas`). |
+| `PERENNOTE_S3_BUCKET`, `PERENNOTE_S3_PREFIX` | Private S3-compatible bucket and optional key prefix (`<prefix>/workspaces/<workspace_id>/<blob_key>`). |
+| `PERENNOTE_S3_ENDPOINT_URL`, `PERENNOTE_S3_REGION` | Custom endpoint for Cloudflare R2 or MinIO and region name. |
+| `PERENNOTE_S3_ACCESS_KEY_ID`, `PERENNOTE_S3_SECRET_ACCESS_KEY` | S3 credentials (or use IAM instance role / standard `AWS_*` env vars). |
+| `PERENNOTE_S3_SSE`, `PERENNOTE_S3_KMS_KEY_ID` | Optional S3 server-side encryption (`AES256` or `aws:kms`) and KMS key ID. |
+| `PERENNOTE_LINKEDIN_CLIENT_ID`, `PERENNOTE_LINKEDIN_CLIENT_SECRET`, `PERENNOTE_LINKEDIN_REDIRECT_URI` | Optional official LinkedIn OAuth 2.0 (`w_member_social`) integration. |
+| `PERENNOTE_GMAIL_CLIENT_ID`, `PERENNOTE_GMAIL_CLIENT_SECRET`, `PERENNOTE_GMAIL_REDIRECT_URI` | Optional invited Gmail OAuth 2.0 (`gmail.send`) mail transport. |
+| `PERENNOTE_ALLOWED_SMTP_PORTS` | Optional comma-separated SMTP port allowlist (defaults to `465,587,2525`). |
+| `PERENNOTE_RATE_LIMIT_LLM_MAX`, `PERENNOTE_RATE_LIMIT_LLM_WINDOW_SECONDS` | Default per-workspace LLM generation quota (defaults to `60` requests per `3600` seconds; overridable per workspace via `PUT /api/admin/quotas/{workspace_id}`). |
+| `PERENNOTE_RATE_LIMIT_MAIL_MAX`, `PERENNOTE_RATE_LIMIT_MAIL_WINDOW_SECONDS` | Default per-workspace outbound mail quota (defaults to `100` requests per `3600` seconds; overridable per workspace via `PUT /api/admin/quotas/{workspace_id}`). |
+
+### 5. Run the hosted web tier and standalone worker
+
+Run the web application behind HTTPS termination (multiple uvicorn workers are safe in hosted mode because PostgreSQL handles concurrency and jobs run out-of-process):
+
+```sh
+PERENNOTE_MODE=hosted \
+python3 -m uvicorn perennote.api:create_app_from_env --factory --host 127.0.0.1 --port 8855 --workers 2
+```
+
+Run one or more standalone worker processes with the `perennote_worker` PostgreSQL role:
+
+```sh
+PERENNOTE_MODE=hosted \
+PERENNOTE_DATABASE_URL="postgresql+psycopg://perennote_worker:PASSWORD@db.example.internal:5432/perennote" \
+perennote-worker --poll-interval 0.5
+```
+
+Each worker performs startup recovery of stale `sending` jobs (`stale_review_required`, zero blind retries), claims jobs across `scheduled_jobs`, `generation_jobs`, and `background_jobs` using `FOR UPDATE SKIP LOCKED`, executes each job in a `WorkspaceScopedSession`, and drains cleanly on `SIGTERM` or `SIGINT`.
+
+### Honest invited-scale limits (v1.0.0)
+
+Perennote v1.0.0 hosted mode is built for invited personal and small-team deployments (friends, family, or a small organization) operated by a single administrator:
+
+- Registration is strictly invite-only (operator email allowlist or single-use/bounded-use admin invite codes). Open public Software as a Service (SaaS) self-registration and subscription billing are out of scope for v1.0.0.
+- Optional Gmail OAuth (`gmail.send`) is designed for Google OAuth testing mode with invited test users; formal Google Cloud Application Security Assessment (CASA) verification for public apps is out of scope for v1.0.0.
+- Workspaces send mail through their own TLS-enforced SMTP provider or connected Gmail OAuth account; bulk transactional relays such as Amazon Simple Email Service (SES) or Postmark and additional social APIs (Bluesky, Mastodon, Facebook Pages) are deferred to v1.1+.
+
 ## Running tests
 
 Build the frontend first so Playwright UI tests exercise the compiled bundle:

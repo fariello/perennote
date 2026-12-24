@@ -62,6 +62,10 @@ VALID_SCHEDULED_JOB_STATUSES: tuple[str, ...] = (
     "cancelled",
     "stale_review_required",
 )
+VALID_RATE_LIMIT_CATEGORIES: tuple[str, ...] = (
+    "llm_generation",
+    "outbound_mail",
+)
 
 XOR_TARGET_CHECK_SQL = (
     "((person_id IS NOT NULL AND household_id IS NULL) "
@@ -842,6 +846,81 @@ class InteractionParticipant(TenantScopedMixin, Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
 
 
+class Invite(Base):
+    """Hosted multi-tenant invite code storing only a cryptographic hash and bounded usage counters."""
+
+    __tablename__ = "invites"
+    __table_args__ = (
+        CheckConstraint("role IN ('owner', 'member')", name="invites_role_valid"),
+        CheckConstraint("max_uses >= 1", name="invites_max_uses_positive"),
+        CheckConstraint("uses_count >= 0 AND uses_count <= max_uses", name="invites_uses_count_bounds"),
+        Index("ix_invites_code_hash", "code_hash", unique=True),
+        Index("ix_invites_workspace_id", "workspace_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=new_id)
+    code_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    email: Mapped[str] = mapped_column(String(320), nullable=False, default="")
+    workspace_id: Mapped[str | None] = mapped_column(
+        String(128),
+        ForeignKey("workspaces.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="owner")
+    max_uses: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    uses_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by_user_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class WorkspaceRateLimit(TenantScopedMixin, Base):
+    """Persistent per-workspace rate-cap policy for LLM generation and outbound mail."""
+
+    __tablename__ = "workspace_rate_limits"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_workspace_rate_limits_workspace_id_id"),
+        UniqueConstraint("workspace_id", "category", name="uq_workspace_rate_limits_ws_category"),
+        CheckConstraint(
+            "category IN ('llm_generation', 'outbound_mail')",
+            name="workspace_rate_limits_category_valid",
+        ),
+        CheckConstraint("max_requests >= 0", name="workspace_rate_limits_max_requests_nonneg"),
+        CheckConstraint("window_seconds >= 1", name="workspace_rate_limits_window_seconds_pos"),
+    )
+
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    max_requests: Mapped[int] = mapped_column(Integer, nullable=False)
+    window_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=3600)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class RateLimitEvent(TenantScopedMixin, Base):
+    """Persistent multi-process sliding-window quota event for per-workspace rate caps."""
+
+    __tablename__ = "rate_limit_events"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_rate_limit_events_workspace_id_id"),
+        CheckConstraint(
+            "category IN ('llm_generation', 'outbound_mail')",
+            name="rate_limit_events_category_valid",
+        ),
+        Index("ix_rate_limit_events_ws_cat_created", "workspace_id", "category", "created_at"),
+    )
+
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_user_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
 TENANT_SCOPED_MODELS: tuple[type[TenantScopedMixin], ...] = (
     UserMembership,
     Household,
@@ -872,3 +951,14 @@ TENANT_SCOPED_TABLES: tuple[str, ...] = tuple(
 )
 
 ALL_TABLES: tuple[str, ...] = ("workspaces",) + TENANT_SCOPED_TABLES
+
+HOSTED_TENANT_TABLES: tuple[str, ...] = (
+    WorkspaceRateLimit.__tablename__,
+    RateLimitEvent.__tablename__,
+)
+
+HOSTED_OPERATIONAL_TABLES: tuple[str, ...] = (
+    Invite.__tablename__,
+) + HOSTED_TENANT_TABLES
+
+RLS_PROTECTED_TABLES: tuple[str, ...] = TENANT_SCOPED_TABLES + HOSTED_TENANT_TABLES

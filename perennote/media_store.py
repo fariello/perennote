@@ -15,12 +15,14 @@ import secrets
 import stat
 import sys
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from sqlalchemy import event, select
 from sqlalchemy.orm import ORMExecuteState, Session
 
+from .auth import resolve_perennote_mode
 from .db_session import WorkspaceScopedSession
 from .models import MediaAsset, SentMessage
 
@@ -306,6 +308,275 @@ class LocalMediaStoreAdapter(MediaStoreAdapter):
         if stat.S_ISLNK(st.st_mode):
             raise InvalidBlobPathError(f"Symlink blob rejected: {valid_key!r}")
         return stat.S_ISREG(st.st_mode)
+
+
+def validate_s3_prefix(prefix: str | None) -> str:
+    """Validate and normalize an optional S3 key prefix without traversal segments."""
+    if prefix is None:
+        return ""
+    if not isinstance(prefix, str):
+        raise InvalidBlobPathError("S3 prefix must be a string.")
+    stripped = prefix.strip().strip("/")
+    if not stripped:
+        return ""
+    if any(ch in stripped for ch in ("\x00", "\\", "\r", "\n")):
+        raise InvalidBlobPathError(f"Invalid characters in S3 prefix: {prefix!r}")
+    segments = stripped.split("/")
+    for seg in segments:
+        if not seg or seg in (".", ".."):
+            raise InvalidBlobPathError(f"Invalid path segment in S3 prefix: {prefix!r}")
+    return "/".join(segments)
+
+
+def _is_s3_not_found_error(exc: Exception) -> bool:
+    """Return True when a boto3/botocore or mocked S3 exception represents a missing object."""
+    if isinstance(exc, (FileNotFoundError, KeyError, BlobNotFoundError)):
+        return True
+    response = getattr(exc, "response", None)
+    if isinstance(response, Mapping):
+        err = response.get("Error")
+        if isinstance(err, Mapping):
+            code = str(err.get("Code") or "").strip()
+            if code in ("NoSuchKey", "NotFound", "404", "NoSuchObject"):
+                return True
+        meta = response.get("ResponseMetadata")
+        if isinstance(meta, Mapping) and meta.get("HTTPStatusCode") == 404:
+            return True
+    return False
+
+
+class S3MediaStoreAdapter(MediaStoreAdapter):
+    """S3-compatible (AWS S3, Cloudflare R2, MinIO) private workspace-scoped blob store.
+
+    Confines every object key strictly under ``<optional-prefix>/workspaces/<workspace_id>/<blob_key>``,
+    uploads objects strictly private (never setting public ACLs), treats missing keys
+    idempotently on ``delete_blob`` and ``exists``, and scrubs S3 credentials from all errors.
+    """
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        prefix: str = "",
+        endpoint_url: str | None = None,
+        region_name: str | None = None,
+        access_key_id: str | None = None,
+        secret_access_key: str | None = None,
+        session_token: str | None = None,
+        server_side_encryption: str | None = None,
+        kms_key_id: str | None = None,
+        client: Any | None = None,
+    ) -> None:
+        clean_bucket = str(bucket or "").strip()
+        if not clean_bucket or any(ch in clean_bucket for ch in ("/", "\\", "\x00", "\r", "\n", " ")):
+            raise InvalidBlobPathError("S3 bucket name must be a valid non-empty bucket identifier.")
+        self.bucket: str = clean_bucket
+        self.prefix: str = validate_s3_prefix(prefix)
+        self.endpoint_url: str | None = (endpoint_url or "").strip() or None
+        self.region_name: str | None = (region_name or "").strip() or None
+        self._access_key_id: str | None = (access_key_id or "").strip() or None
+        self._secret_access_key: str | None = (secret_access_key or "").strip() or None
+        self._session_token: str | None = (session_token or "").strip() or None
+        self.server_side_encryption: str | None = (server_side_encryption or "").strip() or None
+        self.kms_key_id: str | None = (kms_key_id or "").strip() or None
+        self._client: Any | None = client
+
+    def __repr__(self) -> str:
+        return (
+            f"S3MediaStoreAdapter(bucket={self.bucket!r}, prefix={self.prefix!r}, "
+            f"endpoint_url={self.endpoint_url!r}, region_name={self.region_name!r})"
+        )
+
+    def _scrub_secrets(self, message: str) -> str:
+        cleaned = str(message or "")
+        for secret in (self._secret_access_key, self._session_token, self._access_key_id):
+            if secret and len(secret) >= 4 and secret in cleaned:
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+        return cleaned
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        try:
+            import boto3  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise MediaStoreError(
+                "boto3 is required for S3MediaStoreAdapter; install hosted extras "
+                "(pip install -r requirements-hosted.txt or pip install 'perennote[hosted]')."
+            ) from exc
+
+        kwargs: dict[str, Any] = {}
+        if self.endpoint_url:
+            kwargs["endpoint_url"] = self.endpoint_url
+        if self.region_name:
+            kwargs["region_name"] = self.region_name
+        if self._access_key_id:
+            kwargs["aws_access_key_id"] = self._access_key_id
+        if self._secret_access_key:
+            kwargs["aws_secret_access_key"] = self._secret_access_key
+        if self._session_token:
+            kwargs["aws_session_token"] = self._session_token
+        self._client = boto3.client("s3", **kwargs)
+        return self._client
+
+    def object_key(self, workspace_id: str, blob_key: str) -> str:
+        """Validate ``workspace_id`` and ``blob_key`` and return the confined private S3 key."""
+        valid_wid = validate_workspace_id(workspace_id)
+        valid_key = validate_blob_key(blob_key)
+        base = f"workspaces/{valid_wid}/{valid_key}"
+        return f"{self.prefix}/{base}" if self.prefix else base
+
+    def put_blob(
+        self,
+        workspace_id: str,
+        blob_key: str,
+        data: bytes,
+        *,
+        content_type: str | None = None,
+        overwrite: bool = True,
+    ) -> str:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("Blob data must be bytes-like.")
+        valid_key = validate_blob_key(blob_key)
+        obj_key = self.object_key(workspace_id, valid_key)
+        if not overwrite and self.exists(workspace_id, valid_key):
+            raise FileExistsError(f"Blob already exists: {valid_key!r}")
+
+        resolved_ctype = (content_type or "").strip()
+        if not resolved_ctype:
+            resolved_ctype = (
+                "message/rfc822" if valid_key.lower().endswith(".eml") else "application/octet-stream"
+            )
+
+        put_kwargs: dict[str, Any] = {
+            "Bucket": self.bucket,
+            "Key": obj_key,
+            "Body": bytes(data),
+            "ContentType": resolved_ctype,
+        }
+        if self.server_side_encryption:
+            put_kwargs["ServerSideEncryption"] = self.server_side_encryption
+        if self.kms_key_id:
+            put_kwargs["SSEKMSKeyId"] = self.kms_key_id
+
+        try:
+            self._get_client().put_object(**put_kwargs)
+        except Exception as exc:
+            raise MediaStoreError(
+                f"S3 put_object failed for {valid_key!r}: {self._scrub_secrets(str(exc))}"
+            ) from None
+        return valid_key
+
+    def get_blob(self, workspace_id: str, blob_key: str) -> bytes:
+        valid_key = validate_blob_key(blob_key)
+        obj_key = self.object_key(workspace_id, valid_key)
+        try:
+            resp = self._get_client().get_object(Bucket=self.bucket, Key=obj_key)
+        except Exception as exc:
+            if _is_s3_not_found_error(exc):
+                raise BlobNotFoundError(f"Blob not found: {valid_key!r}") from None
+            raise MediaStoreError(
+                f"S3 get_object failed for {valid_key!r}: {self._scrub_secrets(str(exc))}"
+            ) from None
+
+        body = resp.get("Body") if isinstance(resp, Mapping) else getattr(resp, "Body", None)
+        if body is None:
+            raise MediaStoreError(f"S3 get_object returned no Body for {valid_key!r}.")
+        if isinstance(body, (bytes, bytearray, memoryview)):
+            return bytes(body)
+        try:
+            return bytes(body.read())
+        finally:
+            close_fn = getattr(body, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def delete_blob(self, workspace_id: str, blob_key: str) -> bool:
+        valid_key = validate_blob_key(blob_key)
+        obj_key = self.object_key(workspace_id, valid_key)
+        existed = self.exists(workspace_id, valid_key)
+        if not existed:
+            return False
+        try:
+            self._get_client().delete_object(Bucket=self.bucket, Key=obj_key)
+            return True
+        except Exception as exc:
+            if _is_s3_not_found_error(exc):
+                return False
+            raise MediaStoreError(
+                f"S3 delete_object failed for {valid_key!r}: {self._scrub_secrets(str(exc))}"
+            ) from None
+
+    def exists(self, workspace_id: str, blob_key: str) -> bool:
+        valid_key = validate_blob_key(blob_key)
+        obj_key = self.object_key(workspace_id, valid_key)
+        try:
+            self._get_client().head_object(Bucket=self.bucket, Key=obj_key)
+            return True
+        except Exception as exc:
+            if _is_s3_not_found_error(exc):
+                return False
+            raise MediaStoreError(
+                f"S3 head_object failed for {valid_key!r}: {self._scrub_secrets(str(exc))}"
+            ) from None
+
+
+def build_media_store_from_env(
+    *,
+    data_dir: Path | str | None = None,
+    mode: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> MediaStoreAdapter:
+    """Build ``S3MediaStoreAdapter`` in hosted mode or ``LocalMediaStoreAdapter`` in solo mode."""
+    environ = os.environ if env is None else env
+    effective_mode = resolve_perennote_mode(mode, env=environ)
+    if effective_mode == "hosted":
+        bucket = (environ.get("PERENNOTE_S3_BUCKET") or "").strip()
+        if not bucket:
+            raise MediaStoreError(
+                "PERENNOTE_S3_BUCKET is required when PERENNOTE_MODE=hosted."
+            )
+        return S3MediaStoreAdapter(
+            bucket=bucket,
+            prefix=(environ.get("PERENNOTE_S3_PREFIX") or "").strip(),
+            endpoint_url=(environ.get("PERENNOTE_S3_ENDPOINT_URL") or "").strip() or None,
+            region_name=(
+                (environ.get("PERENNOTE_S3_REGION") or environ.get("AWS_REGION") or "").strip()
+                or None
+            ),
+            access_key_id=(
+                (
+                    environ.get("PERENNOTE_S3_ACCESS_KEY_ID")
+                    or environ.get("AWS_ACCESS_KEY_ID")
+                    or ""
+                ).strip()
+                or None
+            ),
+            secret_access_key=(
+                (
+                    environ.get("PERENNOTE_S3_SECRET_ACCESS_KEY")
+                    or environ.get("AWS_SECRET_ACCESS_KEY")
+                    or ""
+                ).strip()
+                or None
+            ),
+            session_token=(
+                (
+                    environ.get("PERENNOTE_S3_SESSION_TOKEN")
+                    or environ.get("AWS_SESSION_TOKEN")
+                    or ""
+                ).strip()
+                or None
+            ),
+            server_side_encryption=(environ.get("PERENNOTE_S3_SSE") or "").strip() or None,
+            kms_key_id=(environ.get("PERENNOTE_S3_KMS_KEY_ID") or "").strip() or None,
+        )
+
+    raw_dir = data_dir or environ.get("PERENNOTE_DATA_DIR") or str(Path.cwd() / "data")
+    return LocalMediaStoreAdapter(Path(raw_dir).expanduser().resolve() / "media")
 
 
 def _is_same_or_descendant_tx(candidate_tx: Any, ancestor_tx: Any) -> bool:

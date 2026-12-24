@@ -391,8 +391,95 @@ class SQLiteJobClaimer(JobClaimer):
         return claimed
 
 
+class PostgresJobClaimer(JobClaimer):
+    """PostgreSQL job claimer using ``FOR UPDATE SKIP LOCKED`` inside a single lock transaction.
+
+    Transitions the claimed row into ``sending`` or ``running`` before committing so
+    multiple concurrent ``perennote-worker`` processes never double-claim or double-send.
+    """
+
+    def claim_next_scheduled_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        ref_now = _as_utc(now)
+        row = session.scalars(
+            select(ScheduledJob)
+            .where(
+                ScheduledJob.status == "scheduled",
+                ScheduledJob.send_at <= ref_now,
+            )
+            .order_by(ScheduledJob.send_at.asc(), ScheduledJob.id.asc())
+            .with_for_update(skip_locked=True)
+            .limit(1)
+        ).first()
+        if row is None:
+            session.rollback()
+            return None
+        row.status = "sending"
+        row.sending_started_at = ref_now
+        row.updated_at = ref_now
+        claimed = ClaimedJob(
+            table=ScheduledJob.__tablename__,
+            job_id=row.id,
+            workspace_id=row.workspace_id,
+            job_type="scheduled_email",
+            timeout_seconds=60,
+        )
+        session.commit()
+        return claimed
+
+    def claim_next_generation_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        ref_now = _as_utc(now)
+        row = session.scalars(
+            select(GenerationJob)
+            .where(GenerationJob.status == "queued")
+            .order_by(GenerationJob.created_at.asc(), GenerationJob.id.asc())
+            .with_for_update(skip_locked=True)
+            .limit(1)
+        ).first()
+        if row is None:
+            session.rollback()
+            return None
+        row.status = "running"
+        row.started_at = ref_now
+        row.updated_at = ref_now
+        claimed = ClaimedJob(
+            table=GenerationJob.__tablename__,
+            job_id=row.id,
+            workspace_id=row.workspace_id,
+            job_type="generation",
+            timeout_seconds=max(1, int(row.timeout_seconds or 60)),
+        )
+        session.commit()
+        return claimed
+
+    def claim_next_background_job(self, session: SystemSession, *, now: datetime) -> ClaimedJob | None:
+        ref_now = _as_utc(now)
+        row = session.scalars(
+            select(BackgroundJob)
+            .where(BackgroundJob.status == "queued")
+            .order_by(BackgroundJob.created_at.asc(), BackgroundJob.id.asc())
+            .with_for_update(skip_locked=True)
+            .limit(1)
+        ).first()
+        if row is None:
+            session.rollback()
+            return None
+        row.status = "running"
+        row.started_at = ref_now
+        row.updated_at = ref_now
+        claimed = ClaimedJob(
+            table=BackgroundJob.__tablename__,
+            job_id=row.id,
+            workspace_id=row.workspace_id,
+            job_type=row.job_type,
+            timeout_seconds=max(1, int(row.timeout_seconds or 60)),
+        )
+        session.commit()
+        return claimed
+
+
 _DIALECT_CLAIMERS: dict[str, Callable[[], JobClaimer]] = {
     "sqlite": SQLiteJobClaimer,
+    "postgresql": PostgresJobClaimer,
 }
 
 
@@ -1581,3 +1668,147 @@ def register_linkedin_publish_handler(
             key_ring_loader=key_ring_loader,
         ),
     )
+
+
+async def run_standalone_worker(
+    *,
+    engine: Engine | None = None,
+    database_url: str | None = None,
+    data_dir: Path | str | None = None,
+    media_store: MediaStoreAdapter | None = None,
+    mail_transport: MailTransportAdapter | None = None,
+    registry: JobRegistry | None = None,
+    claimer: JobClaimer | None = None,
+    mode: str | None = None,
+    poll_interval_seconds: float = 0.5,
+    once: bool = False,
+    install_signals: bool = True,
+    stop_event: asyncio.Event | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run the standalone hosted worker loop across ``scheduled_jobs``, ``generation_jobs``, and ``background_jobs``.
+
+    Performs startup stale-sending recovery (``stale_review_required``, zero blind retries),
+    claims jobs atomically via the dialect ``JobClaimer`` (PostgreSQL ``FOR UPDATE SKIP LOCKED``
+    or SQLite ``BEGIN IMMEDIATE``), executes each claimed job inside ``WorkspaceScopedSession``
+    bound to that job's ``workspace_id``, and handles ``SIGTERM``/``SIGINT`` cleanly by draining
+    the in-flight job before exiting.
+    """
+    import signal
+
+    from . import config as cfg_mod
+    from . import png_renderer as png_renderer_mod
+    from . import social as social_mod
+    from .auth import resolve_perennote_mode
+    from .db_session import create_db_engine, resolve_database_url
+    from .mail_transport import build_mail_transport_from_env
+    from .media_store import attach_blob_cleanup_hooks, build_media_store_from_env
+
+    environ = os.environ if env is None else env
+    effective_mode = resolve_perennote_mode(mode, env=environ) or "hosted"
+    paths = cfg_mod.PerennotePaths.from_data_dir(data_dir)
+    owns_engine = engine is None
+    resolved_engine = engine or create_db_engine(
+        resolve_database_url(database_url, data_dir=paths.data_dir)
+    )
+    resolved_media_store = media_store or build_media_store_from_env(
+        data_dir=paths.data_dir,
+        mode=effective_mode,
+        env=environ,
+    )
+    resolved_mail_transport = mail_transport or build_mail_transport_from_env(
+        media_store=resolved_media_store,
+        mode=effective_mode,
+        env=environ,
+    )
+
+    resolved_registry = registry or JobRegistry()
+    if resolved_registry.get_generation() is None:
+        register_generation_job_handler(
+            resolved_registry,
+            mode=effective_mode,
+        )
+    if resolved_registry.get_background(CARD_PNG_RENDER_JOB_TYPE) is None:
+        register_card_png_render_handler(
+            resolved_registry,
+            media_store=resolved_media_store,
+            paths=paths,
+            renderer=png_renderer_mod.IsolatedPngRenderer(),
+        )
+    if resolved_registry.get_background(LINKEDIN_PUBLISH_JOB_TYPE) is None:
+        social_reg = social_mod.SocialAdapterRegistry()
+        social_reg.register(
+            social_mod.LinkedInPublisher(social_mod.LinkedInOAuthConfig.from_env(environ))
+        )
+        register_linkedin_publish_handler(
+            resolved_registry,
+            media_store=resolved_media_store,
+            social_registry=social_reg,
+        )
+
+    runner = AsyncJobRunner(
+        engine=resolved_engine,
+        media_store=resolved_media_store,
+        mail_transport=resolved_mail_transport,
+        registry=resolved_registry,
+        claimer=claimer,
+        lock_path=None,
+        poll_interval_seconds=poll_interval_seconds,
+        enforce_solo_single_worker=False,
+    )
+
+    detach_hooks = attach_blob_cleanup_hooks(WorkspaceScopedSession, resolved_media_store)
+    shutdown_event = stop_event or asyncio.Event()
+    installed_sigs: list[int] = []
+    loop = asyncio.get_running_loop()
+
+    def _request_shutdown() -> None:
+        shutdown_event.set()
+
+    if install_signals:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _request_shutdown)
+                installed_sigs.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+    processed = 0
+    recovered: dict[str, int] = {}
+    try:
+        recovered = await runner.recover_stale_jobs()
+        if once:
+            while not shutdown_event.is_set():
+                claimed = await runner.run_once()
+                if claimed is None:
+                    break
+                processed += 1
+        else:
+            while not shutdown_event.is_set():
+                claimed = await runner.run_once()
+                if claimed is not None:
+                    processed += 1
+                    continue
+                try:
+                    await asyncio.wait_for(
+                        shutdown_event.wait(),
+                        timeout=runner.poll_interval_seconds,
+                    )
+                except TimeoutError:
+                    pass
+    finally:
+        for sig in installed_sigs:
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+        detach_hooks()
+        if owns_engine:
+            resolved_engine.dispose()
+
+    return {
+        "ok": True,
+        "mode": effective_mode,
+        "recovered": recovered,
+        "processed": processed,
+    }

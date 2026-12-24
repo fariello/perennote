@@ -17,13 +17,13 @@ import os
 import tempfile
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -40,10 +40,19 @@ from . import png_renderer as png_renderer_mod
 from . import social as social_mod
 from . import xlsx_io
 from .auth import (
+    RATE_LIMIT_CATEGORY_LLM,
+    RATE_LIMIT_CATEGORY_MAIL,
     AuthAdapter,
     AuthContext,
+    OIDCAuthAdapter,
     build_auth_adapter_from_env,
+    build_llm_rate_cap_hook,
+    create_invite,
+    enforce_workspace_rate_limit,
     issue_csrf_cookie,
+    require_instance_admin,
+    require_workspace_owner,
+    resolve_default_rate_limits_from_env,
     resolve_perennote_mode,
 )
 from .db_session import (
@@ -51,6 +60,7 @@ from .db_session import (
     TenantIsolationError,
     WorkspaceScopedSession,
     create_db_engine,
+    open_system_session,
     open_workspace_session,
     resolve_database_url,
 )
@@ -68,16 +78,33 @@ from .jobs import (
     register_linkedin_publish_handler,
     resolve_target_person_ids,
 )
-from .mail_transport import MailTransportAdapter, MailTransportError, SMTPMailTransportAdapter
+from .mail_transport import (
+    DEFAULT_SMTP_PURPOSE,
+    GMAIL_OAUTH_CREDENTIAL_PURPOSE,
+    GmailOAuthConfig,
+    MailConfigurationError,
+    MailTransportAdapter,
+    MailTransportError,
+    SMTPMailTransportAdapter,
+    build_gmail_authorize_url,
+    build_hosted_smtp_host_validator,
+    build_mail_transport_from_env,
+    disconnect_gmail_credential,
+    exchange_gmail_code,
+    get_gmail_connection_status,
+    store_gmail_tokens,
+)
 from .media_store import (
     BlobNotFoundError,
     LocalMediaStoreAdapter,
     MediaStoreAdapter,
     attach_blob_cleanup_hooks,
+    build_media_store_from_env,
 )
 from .models import (
     VALID_DECISIONS,
     VALID_OCCASION_TYPES,
+    VALID_RATE_LIMIT_CATEGORIES,
     VALID_RECURRENCES,
     BackgroundJob,
     Campaign,
@@ -88,6 +115,7 @@ from .models import (
     Household,
     Interaction,
     InteractionParticipant,
+    Invite,
     LLMBackend,
     MediaAsset,
     OccasionDate,
@@ -99,8 +127,10 @@ from .models import (
     SignerGroup,
     SignerGroupMember,
     SocialPost,
+    UserMembership,
     Workspace,
     WorkspaceCredential,
+    WorkspaceRateLimit,
     new_id,
     utc_now,
 )
@@ -1256,6 +1286,58 @@ class LinkedInPublishRequest(BaseModel):
     timeout_seconds: int = Field(default=30, ge=1, le=120)
 
 
+class InviteCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(default="", max_length=320)
+    workspace_id: str | None = Field(default=None, max_length=128)
+    role: str = Field(default="owner", max_length=32)
+    max_uses: int = Field(default=1, ge=1, le=1000)
+    expires_in_hours: int | None = Field(default=None, ge=1, le=8760)
+    note: str = Field(default="", max_length=1000)
+
+
+class WorkspaceQuotaUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: str = Field(..., min_length=1, max_length=64)
+    max_requests: int = Field(..., ge=0, le=1000000)
+    window_seconds: int = Field(default=3600, ge=1, le=2592000)
+
+
+class WorkspaceMemberUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: str | None = Field(default=None, max_length=32)
+    status: str | None = Field(default=None, max_length=32)
+
+
+class SMTPCredentialUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host: str = Field(..., min_length=1, max_length=255)
+    port: int = Field(default=587, ge=1, le=65535)
+    username: str = Field(..., min_length=1, max_length=320)
+    password: str = Field(..., min_length=1, max_length=1024)
+    tls_mode: str = Field(default="starttls", max_length=32)
+    label: str = Field(default="Workspace SMTP", max_length=255)
+
+
+class GmailConnectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    redirect_uri: str | None = Field(default=None, max_length=2048)
+    scope: str | None = Field(default=None, max_length=512)
+
+
+class GmailCallbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(..., min_length=1, max_length=2048)
+    state: str = Field(..., min_length=1, max_length=512)
+    redirect_uri: str | None = Field(default=None, max_length=2048)
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
@@ -1293,21 +1375,61 @@ def create_app(
     linkedin_http_transport: httpx.AsyncBaseTransport | None = None,
     oauth_state_store: social_mod.OAuthStateStore | None = None,
     social_credential_auth_hook: Callable[[AuthContext], None] | None = None,
+    gmail_config: GmailOAuthConfig | None = None,
+    gmail_oauth_http_transport: httpx.AsyncBaseTransport | None = None,
+    gmail_send_http_transport: httpx.BaseTransport | None = None,
+    mail_rate_limit_hook: Callable[[WorkspaceScopedSession, AuthContext], None] | None = None,
 ) -> FastAPI:
     """Create and wire the Perennote v1.0.0 FastAPI ASGI application."""
+    effective_mode = resolve_perennote_mode(perennote_mode)
+    is_hosted_mode = effective_mode == "hosted"
+    # In hosted mode, disable the embedded solo web-process job loop; standalone perennote-worker runs jobs.
+    effective_start_embedded_worker = False if is_hosted_mode else bool(start_embedded_worker)
+
     paths = cfg_mod.PerennotePaths.from_data_dir(
         data_dir,
         templates_dir=templates_dir,
         assets_dir=assets_dir,
     )
     resolved_engine = engine or create_db_engine(resolve_database_url(data_dir=paths.data_dir))
-    resolved_media_store: MediaStoreAdapter = media_store or LocalMediaStoreAdapter(
-        paths.data_dir / "media"
+    resolved_media_store: MediaStoreAdapter = (
+        media_store
+        if media_store is not None
+        else (
+            build_media_store_from_env(data_dir=paths.data_dir, mode="hosted")
+            if is_hosted_mode
+            else LocalMediaStoreAdapter(paths.data_dir / "media")
+        )
     )
-    resolved_mail_transport: MailTransportAdapter = mail_transport or SMTPMailTransportAdapter(
-        media_store=resolved_media_store
+    resolved_gmail_config = (
+        gmail_config if gmail_config is not None else GmailOAuthConfig.from_env()
     )
-    resolved_auth: AuthAdapter = auth_adapter or build_auth_adapter_from_env(resolved_engine)
+    resolved_mail_transport: MailTransportAdapter = (
+        mail_transport
+        if mail_transport is not None
+        else (
+            build_mail_transport_from_env(
+                media_store=resolved_media_store,
+                key_ring=key_ring,
+                key_ring_loader=key_ring_loader,
+                mode="hosted",
+                gmail_config=resolved_gmail_config,
+                gmail_http_transport=gmail_send_http_transport,
+                smtp_resolver=net_guard_resolver,
+            )
+            if is_hosted_mode
+            else SMTPMailTransportAdapter(
+                media_store=resolved_media_store,
+                key_ring=key_ring,
+                key_ring_loader=key_ring_loader,
+            )
+        )
+    )
+    resolved_auth: AuthAdapter = (
+        auth_adapter
+        if auth_adapter is not None
+        else build_auth_adapter_from_env(resolved_engine, mode=perennote_mode)
+    )
     resolved_registry = job_registry or JobRegistry()
     resolved_png_renderer = png_renderer or png_renderer_mod.IsolatedPngRenderer()
     resolved_linkedin_config = (
@@ -1324,6 +1446,41 @@ def create_app(
             )
         )
     resolved_oauth_state_store = oauth_state_store or social_mod.OAuthStateStore()
+
+    hosted_defaults = resolve_default_rate_limits_from_env()
+    default_llm_max, default_llm_win = hosted_defaults[RATE_LIMIT_CATEGORY_LLM]
+    default_mail_max, default_mail_win = hosted_defaults[RATE_LIMIT_CATEGORY_MAIL]
+
+    resolved_llm_pre_enqueue_hook = llm_pre_enqueue_hook
+    if resolved_llm_pre_enqueue_hook is None and is_hosted_mode:
+        resolved_llm_pre_enqueue_hook = build_llm_rate_cap_hook(
+            default_max_requests=default_llm_max,
+            default_window_seconds=default_llm_win,
+        )
+
+    def _default_mail_rate_limit_hook(
+        session: WorkspaceScopedSession,
+        ctx: AuthContext,
+    ) -> None:
+        if is_hosted_mode:
+            enforce_workspace_rate_limit(
+                session,
+                category=RATE_LIMIT_CATEGORY_MAIL,
+                actor_user_id=ctx.user_id,
+                default_max_requests=default_mail_max,
+                default_window_seconds=default_mail_win,
+            )
+        else:
+            enforce_workspace_rate_limit(
+                session,
+                category=RATE_LIMIT_CATEGORY_MAIL,
+                actor_user_id=ctx.user_id,
+                default_max_requests=None,
+            )
+
+    resolved_mail_rate_limit_hook = (
+        mail_rate_limit_hook if mail_rate_limit_hook is not None else _default_mail_rate_limit_hook
+    )
 
     if resolved_registry.get_generation() is None:
         register_generation_job_handler(
@@ -1396,7 +1553,7 @@ def create_app(
         }
 
     effective_lock_path: Path | str | None = worker_lock_path
-    if effective_lock_path is None and start_embedded_worker:
+    if effective_lock_path is None and effective_start_embedded_worker:
         effective_lock_path = paths.data_dir / ".perennote-worker.lock"
 
     resolved_runner = job_runner or AsyncJobRunner(
@@ -1405,6 +1562,7 @@ def create_app(
         mail_transport=resolved_mail_transport,
         registry=resolved_registry,
         lock_path=effective_lock_path,
+        enforce_solo_single_worker=not is_hosted_mode,
     )
     resolved_dist = Path(static_dist_dir) if static_dist_dir is not None else (cfg_mod.STATIC_DIR / "dist")
     poll_interval = max(0.01, float(sse_poll_interval))
@@ -1416,11 +1574,11 @@ def create_app(
             resolved_media_store,
         )
         try:
-            if start_embedded_worker:
+            if effective_start_embedded_worker:
                 await resolved_runner.start()
             yield
         finally:
-            if start_embedded_worker:
+            if effective_start_embedded_worker:
                 await resolved_runner.stop()
             detach_blob_hooks()
 
@@ -1434,12 +1592,15 @@ def create_app(
     app.state.auth_adapter = resolved_auth
     app.state.job_registry = resolved_registry
     app.state.job_runner = resolved_runner
+    app.state.start_embedded_worker = effective_start_embedded_worker
     app.state.static_dist_dir = resolved_dist
-    app.state.llm_pre_enqueue_hook = llm_pre_enqueue_hook
+    app.state.llm_pre_enqueue_hook = resolved_llm_pre_enqueue_hook
+    app.state.mail_rate_limit_hook = resolved_mail_rate_limit_hook
     app.state.png_renderer = resolved_png_renderer
     app.state.social_registry = resolved_social_registry
     app.state.oauth_state_store = resolved_oauth_state_store
     app.state.social_credential_auth_hook = social_credential_auth_hook
+    app.state.gmail_config = resolved_gmail_config
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Callable[..., Any]) -> Response:
@@ -1478,8 +1639,85 @@ def create_app(
         return {
             "ok": True,
             "version": "1.0.0",
-            "mode": resolve_perennote_mode() or "unconfigured",
+            "mode": _current_mode() or "unconfigured",
         }
+
+    @app.get("/api/auth/login", response_model=None)
+    async def api_auth_login(
+        request: Request,
+        response: Response,
+        invite_code: str | None = Query(default=None),
+        redirect: bool = Query(default=True),
+    ) -> Response | dict[str, Any]:
+        if not isinstance(resolved_auth, OIDCAuthAdapter):
+            raise HTTPException(
+                status_code=403,
+                detail="OIDC login is available only when PERENNOTE_MODE=hosted.",
+            )
+        wants_json = (not redirect) or (
+            "application/json" in (request.headers.get("accept") or "").lower()
+            and "text/html" not in (request.headers.get("accept") or "").lower()
+        )
+        if wants_json:
+            return await resolved_auth.start_login(
+                request,
+                response,
+                invite_code=invite_code,
+            )
+        redir_response = RedirectResponse(url="/", status_code=302)
+        login_info = await resolved_auth.start_login(
+            request,
+            redir_response,
+            invite_code=invite_code,
+        )
+        redir_response.headers["location"] = login_info["authorize_url"]
+        return redir_response
+
+    @app.get("/api/auth/callback")
+    async def api_auth_callback(
+        request: Request,
+        response: Response,
+        code: str = Query(default=""),
+        state: str = Query(default=""),
+        invite_code: str | None = Query(default=None),
+        error: str = Query(default=""),
+        error_description: str = Query(default=""),
+    ) -> dict[str, Any]:
+        if not isinstance(resolved_auth, OIDCAuthAdapter):
+            raise HTTPException(
+                status_code=403,
+                detail="OIDC callback is available only when PERENNOTE_MODE=hosted.",
+            )
+        ctx = await resolved_auth.complete_callback(
+            request,
+            response,
+            code=code,
+            state=state,
+            invite_code=invite_code,
+            error=error,
+            error_description=error_description,
+        )
+        return {
+            "ok": True,
+            "workspace_id": ctx.workspace_id,
+            "user_id": ctx.user_id,
+            "email": ctx.email,
+            "role": ctx.role,
+            "is_instance_admin": ctx.is_instance_admin,
+            "auth_method": ctx.auth_method,
+        }
+
+    @app.post("/api/auth/logout")
+    def api_auth_logout(
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        resolved_auth.validate_csrf(request)
+        if isinstance(resolved_auth, OIDCAuthAdapter):
+            resolved_auth.logout(response)
+        else:
+            response.delete_cookie(key="perennote_csrf", path="/")
+        return {"ok": True}
 
     @app.get("/api/auth/me")
     def api_auth_me(
@@ -1557,6 +1795,7 @@ def create_app(
         ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to modify workspace settings.")
         ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
         if ws is None:
             raise HTTPException(status_code=404, detail="Workspace not found.")
@@ -1957,8 +2196,10 @@ def create_app(
     @app.delete("/api/signers/{signer_id}")
     def api_delete_signer(
         signer_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete signers.")
         signer = session.scalars(select(Signer).where(Signer.id == signer_id)).first()
         if signer is None:
             raise HTTPException(status_code=404, detail="Signer not found.")
@@ -2123,8 +2364,10 @@ def create_app(
     @app.delete("/api/signer-groups/{group_id}")
     def api_delete_signer_group(
         group_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete signer groups.")
         group = session.scalars(select(SignerGroup).where(SignerGroup.id == group_id)).first()
         if group is None:
             raise HTTPException(status_code=404, detail="Signer group not found.")
@@ -2530,8 +2773,10 @@ def create_app(
     @app.delete("/api/people/{person_id}")
     def api_delete_person(
         person_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete contacts.")
         person = session.scalars(select(Person).where(Person.id == person_id)).first()
         if person is None:
             raise HTTPException(status_code=404, detail="Person not found.")
@@ -2939,8 +3184,10 @@ def create_app(
     @app.delete("/api/households/{household_id}")
     def api_delete_household(
         household_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete households.")
         hh = session.scalars(select(Household).where(Household.id == household_id)).first()
         if hh is None:
             raise HTTPException(status_code=404, detail="Household not found.")
@@ -3225,8 +3472,10 @@ def create_app(
     @app.delete("/api/campaigns/{campaign_id}")
     def api_delete_campaign(
         campaign_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete campaigns.")
         camp = session.scalars(select(Campaign).where(Campaign.id == campaign_id)).first()
         if camp is None:
             raise HTTPException(status_code=404, detail="Campaign not found.")
@@ -3818,6 +4067,9 @@ def create_app(
     ) -> dict[str, Any]:
         def _do_send_sync() -> dict[str, Any]:
             with open_workspace_session(resolved_engine, ctx.workspace_id) as session:
+                mail_rl_hook = getattr(app.state, "mail_rate_limit_hook", None)
+                if mail_rl_hook is not None:
+                    mail_rl_hook(session, ctx)
                 (
                     msg,
                     note,
@@ -3903,8 +4155,12 @@ def create_app(
     @app.post("/api/scheduled", status_code=201)
     def api_create_scheduled_job(
         payload: SendOrScheduleRequest,
+        ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        mail_rl_hook = getattr(app.state, "mail_rate_limit_hook", None)
+        if mail_rl_hook is not None:
+            mail_rl_hook(session, ctx)
         if not payload.send_at or not payload.send_at.strip():
             raise HTTPException(status_code=422, detail="send_at ISO-8601 timestamp is required.")
         try:
@@ -4032,8 +4288,10 @@ def create_app(
     @app.delete("/api/sent-messages/{message_id}")
     def api_delete_sent_message(
         message_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete sent message archives.")
         row = session.scalars(select(SentMessage).where(SentMessage.id == message_id)).first()
         if row is None:
             raise HTTPException(status_code=404, detail="Sent message not found.")
@@ -4195,6 +4453,7 @@ def create_app(
         ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to configure LLM backends.")
         norm_driver, norm_model, norm_url = _validate_backend_fields(
             driver_type=payload.driver_type,
             model=payload.model,
@@ -4293,6 +4552,7 @@ def create_app(
         ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to modify LLM backends.")
         backend = session.scalars(select(LLMBackend).where(LLMBackend.id == backend_id)).first()
         if backend is None:
             raise HTTPException(status_code=404, detail="LLM backend not found.")
@@ -4478,6 +4738,7 @@ def create_app(
         ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete LLM backends.")
         backend = session.scalars(select(LLMBackend).where(LLMBackend.id == backend_id)).first()
         if backend is None:
             raise HTTPException(status_code=404, detail="LLM backend not found.")
@@ -4818,6 +5079,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Signer group not found.")
 
         request_snapshot = {
+            "actor_user_id": ctx.user_id,
             "llm_backend_id": backend.id,
             "card_draft_id": draft.id if draft is not None else None,
             "person_id": person_id,
@@ -5539,6 +5801,531 @@ def create_app(
             ).all()
         )
         return {"posts": [_serialize_social_post(p) for p in rows]}
+
+    # -----------------------------------------------------------------------
+    # Hosted workspace members, SMTP credentials, Gmail OAuth, and instance admin
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/workspace/members")
+    def api_list_workspace_members(
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to view workspace members.")
+        rows = list(
+            session.scalars(
+                select(UserMembership).order_by(
+                    UserMembership.created_at.asc(),
+                    UserMembership.id.asc(),
+                )
+            ).all()
+        )
+        return {
+            "members": [
+                {
+                    "id": m.id,
+                    "workspace_id": m.workspace_id,
+                    "user_id": m.user_id,
+                    "email": m.email,
+                    "display_name": m.display_name,
+                    "role": m.role,
+                    "is_instance_admin": bool(m.is_instance_admin),
+                    "status": m.status,
+                    "created_at": _iso_dt(m.created_at),
+                    "updated_at": _iso_dt(m.updated_at),
+                }
+                for m in rows
+            ]
+        }
+
+    @app.patch("/api/workspace/members/{member_id}")
+    def api_update_workspace_member(
+        member_id: str,
+        payload: WorkspaceMemberUpdateRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to manage workspace members.")
+        member = session.scalars(select(UserMembership).where(UserMembership.id == member_id)).first()
+        if member is None:
+            raise HTTPException(status_code=404, detail="Workspace member not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        if "role" in updates and updates["role"] is not None:
+            clean_role = str(updates["role"]).strip().lower()
+            if clean_role not in ("owner", "member"):
+                raise HTTPException(status_code=422, detail="Member role must be 'owner' or 'member'.")
+            member.role = clean_role
+        if "status" in updates and updates["status"] is not None:
+            clean_status = str(updates["status"]).strip().lower()
+            if clean_status not in ("active", "disabled"):
+                raise HTTPException(status_code=422, detail="Member status must be 'active' or 'disabled'.")
+            member.status = clean_status
+        member.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {
+            "member": {
+                "id": member.id,
+                "workspace_id": member.workspace_id,
+                "user_id": member.user_id,
+                "email": member.email,
+                "role": member.role,
+                "status": member.status,
+            }
+        }
+
+    @app.delete("/api/workspace/members/{member_id}")
+    def api_delete_workspace_member(
+        member_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to remove workspace members.")
+        member = session.scalars(select(UserMembership).where(UserMembership.id == member_id)).first()
+        if member is None:
+            raise HTTPException(status_code=404, detail="Workspace member not found.")
+        if member.user_id == ctx.user_id:
+            raise HTTPException(status_code=422, detail="Owners cannot delete their own membership.")
+        session.delete(member)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": member_id}
+
+    @app.get("/api/credentials/smtp")
+    def api_get_smtp_credential_status(
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        row = session.scalars(
+            select(WorkspaceCredential)
+            .where(WorkspaceCredential.purpose == DEFAULT_SMTP_PURPOSE)
+            .order_by(WorkspaceCredential.updated_at.desc(), WorkspaceCredential.id.desc())
+        ).first()
+        if row is None:
+            return {"configured": False}
+        meta = _parse_json_obj(row.metadata_json)
+        return {
+            "configured": True,
+            "credential_id": row.id,
+            "label": row.label,
+            "host": str(meta.get("host") or ""),
+            "port": meta.get("port"),
+            "tls_mode": str(meta.get("tls_mode") or "starttls"),
+            "username_masked": str(meta.get("username_masked") or ""),
+            "updated_at": _iso_dt(row.updated_at),
+        }
+
+    @app.put("/api/credentials/smtp")
+    def api_put_smtp_credential(
+        payload: SMTPCredentialUpdateRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to update SMTP credentials.")
+        clean_tls = payload.tls_mode.strip().lower()
+        if clean_tls not in ("starttls", "tls", "smtps", "ssl", "implicit_tls", "implicit-tls"):
+            raise HTTPException(
+                status_code=422,
+                detail="Plaintext SMTP is prohibited; tls_mode must be 'starttls' or 'smtps'.",
+            )
+        norm_tls = "smtps" if clean_tls in ("smtps", "ssl", "implicit_tls", "implicit-tls") else "starttls"
+        if is_hosted_mode:
+            validator = build_hosted_smtp_host_validator(resolver=net_guard_resolver)
+            try:
+                validator(payload.host.strip(), int(payload.port))
+            except MailConfigurationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        kr = _resolve_key_ring()
+        now = utc_now()
+        existing = session.scalars(
+            select(WorkspaceCredential)
+            .where(WorkspaceCredential.purpose == DEFAULT_SMTP_PURPOSE)
+            .order_by(WorkspaceCredential.updated_at.desc(), WorkspaceCredential.id.desc())
+        ).first()
+        cred_id = existing.id if existing is not None else new_id()
+        key_ver, env_json = crypto_mod.encrypt_json(
+            {
+                "host": payload.host.strip(),
+                "port": int(payload.port),
+                "username": payload.username.strip(),
+                "password": payload.password,
+                "tls_mode": norm_tls,
+            },
+            workspace_id=ctx.workspace_id,
+            credential_id=cred_id,
+            purpose=DEFAULT_SMTP_PURPOSE,
+            key_ring=kr,
+        )
+        raw_user = payload.username.strip()
+        masked_user = (
+            f"{raw_user[:2]}***@{raw_user.split('@', 1)[1]}"
+            if "@" in raw_user
+            else (f"{raw_user[:2]}***" if len(raw_user) > 2 else "***")
+        )
+        meta = {
+            "host": payload.host.strip(),
+            "port": int(payload.port),
+            "tls_mode": norm_tls,
+            "username_masked": masked_user,
+        }
+        if existing is not None:
+            existing.key_version = key_ver
+            existing.ciphertext = env_json
+            existing.label = payload.label.strip() or "Workspace SMTP"
+            existing.metadata_json = json.dumps(meta, ensure_ascii=False)
+            existing.updated_at = now
+        else:
+            session.add(
+                WorkspaceCredential(
+                    id=cred_id,
+                    workspace_id=ctx.workspace_id,
+                    purpose=DEFAULT_SMTP_PURPOSE,
+                    label=payload.label.strip() or "Workspace SMTP",
+                    key_version=key_ver,
+                    ciphertext=env_json,
+                    metadata_json=json.dumps(meta, ensure_ascii=False),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        _handle_db_commit(session)
+        return {
+            "ok": True,
+            "configured": True,
+            "credential_id": cred_id,
+            "host": meta["host"],
+            "port": meta["port"],
+            "tls_mode": meta["tls_mode"],
+            "username_masked": masked_user,
+        }
+
+    @app.delete("/api/credentials/smtp")
+    def api_delete_smtp_credential(
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete SMTP credentials.")
+        rows = list(
+            session.scalars(
+                select(WorkspaceCredential).where(WorkspaceCredential.purpose == DEFAULT_SMTP_PURPOSE)
+            ).all()
+        )
+        for row in rows:
+            session.delete(row)
+        _handle_db_commit(session)
+        return {"ok": True, "deleted": len(rows) > 0}
+
+    # Gmail OAuth (gmail.send) connect / callback / disconnect / masked status
+
+    @app.get("/api/mail/gmail/status")
+    def api_gmail_status(
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        return {
+            "connection": get_gmail_connection_status(
+                session,
+                config=resolved_gmail_config,
+            )
+        }
+
+    @app.post("/api/mail/gmail/connect")
+    def api_gmail_connect(
+        payload: GmailConnectRequest | None = None,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to connect Gmail OAuth.")
+        try:
+            valid_redirect = social_mod.validate_configured_redirect_uri(
+                payload.redirect_uri if payload is not None else None,
+                expected_redirect_uri=resolved_gmail_config.redirect_uri,
+            )
+            pending = resolved_oauth_state_store.issue(
+                workspace_id=ctx.workspace_id,
+                user_id=ctx.user_id,
+                provider_id=GMAIL_OAUTH_CREDENTIAL_PURPOSE,
+                redirect_uri=valid_redirect,
+            )
+            authorize_url = build_gmail_authorize_url(
+                resolved_gmail_config,
+                state=pending.state,
+                code_challenge=pending.code_challenge,
+                redirect_uri=valid_redirect,
+                scope=payload.scope if payload is not None else None,
+            )
+        except social_mod.SocialError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        except MailConfigurationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        return {
+            "provider": "gmail",
+            "authorize_url": authorize_url,
+            "state": pending.state,
+            "code_challenge_method": "S256",
+            "expires_in_seconds": resolved_oauth_state_store.ttl_seconds,
+        }
+
+    async def _complete_gmail_callback(
+        *,
+        code: str,
+        state: str,
+        redirect_uri: str | None,
+        ctx: AuthContext,
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to connect Gmail OAuth.")
+        try:
+            valid_redirect = social_mod.validate_configured_redirect_uri(
+                redirect_uri,
+                expected_redirect_uri=resolved_gmail_config.redirect_uri,
+            )
+            pending = resolved_oauth_state_store.consume(
+                state=state,
+                workspace_id=ctx.workspace_id,
+                user_id=ctx.user_id,
+                provider_id=GMAIL_OAUTH_CREDENTIAL_PURPOSE,
+                redirect_uri=valid_redirect,
+            )
+            bundle = await exchange_gmail_code(
+                resolved_gmail_config,
+                code=code,
+                code_verifier=pending.code_verifier,
+                redirect_uri=pending.redirect_uri,
+                transport=gmail_oauth_http_transport,
+            )
+        except social_mod.SocialError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        except MailTransportError as exc:
+            raise HTTPException(status_code=502, detail=redact_job_error(str(exc))) from None
+
+        kr = _resolve_key_ring()
+        with open_workspace_session(resolved_engine, ctx.workspace_id) as session:
+            store_gmail_tokens(session, bundle, key_ring=kr)
+            _handle_db_commit(session)
+            connection = get_gmail_connection_status(session, config=resolved_gmail_config)
+        return {"ok": True, "connection": connection}
+
+    @app.get("/api/mail/gmail/callback")
+    async def api_gmail_callback_get(
+        code: str = Query(default=""),
+        state: str = Query(default=""),
+        error: str = Query(default=""),
+        error_description: str = Query(default=""),
+        redirect_uri: str | None = Query(default=None),
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        if error:
+            safe_err = redact_job_error(f"{error}: {error_description}")
+            raise HTTPException(status_code=400, detail=f"Gmail OAuth refused: {safe_err}")
+        if not code.strip():
+            raise HTTPException(status_code=400, detail="Missing Gmail OAuth authorization code.")
+        return await _complete_gmail_callback(
+            code=code,
+            state=state,
+            redirect_uri=redirect_uri,
+            ctx=ctx,
+        )
+
+    @app.post("/api/mail/gmail/callback")
+    async def api_gmail_callback_post(
+        payload: GmailCallbackRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        return await _complete_gmail_callback(
+            code=payload.code,
+            state=payload.state,
+            redirect_uri=payload.redirect_uri,
+            ctx=ctx,
+        )
+
+    @app.delete("/api/mail/gmail/disconnect")
+    @app.post("/api/mail/gmail/disconnect")
+    def api_gmail_disconnect(
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to disconnect Gmail OAuth.")
+        removed = disconnect_gmail_credential(session)
+        _handle_db_commit(session)
+        return {
+            "ok": True,
+            "disconnected": removed,
+            "connection": get_gmail_connection_status(session, config=resolved_gmail_config),
+        }
+
+    # Instance admin routes (/api/admin/invites, /api/admin/quotas)
+
+    def _serialize_invite(inv: Invite) -> dict[str, Any]:
+        return {
+            "id": inv.id,
+            "code_hash_prefix": inv.code_hash[:12],
+            "email": inv.email,
+            "workspace_id": inv.workspace_id,
+            "role": inv.role,
+            "max_uses": int(inv.max_uses),
+            "uses_count": int(inv.uses_count),
+            "expires_at": _iso_dt(inv.expires_at),
+            "revoked_at": _iso_dt(inv.revoked_at),
+            "created_by_user_id": inv.created_by_user_id,
+            "note": inv.note,
+            "created_at": _iso_dt(inv.created_at),
+            "updated_at": _iso_dt(inv.updated_at),
+        }
+
+    @app.get("/api/admin/invites")
+    def api_admin_list_invites(
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        require_instance_admin(ctx)
+        with open_system_session(resolved_engine, reason="admin list invites") as sys_session:
+            rows = list(
+                sys_session.scalars(
+                    select(Invite).order_by(Invite.created_at.desc(), Invite.id.desc())
+                ).all()
+            )
+            return {"invites": [_serialize_invite(r) for r in rows]}
+
+    @app.post("/api/admin/invites", status_code=201)
+    def api_admin_create_invite(
+        payload: InviteCreateRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        require_instance_admin(ctx)
+        expires_at = (
+            utc_now() + timedelta(hours=int(payload.expires_in_hours))
+            if payload.expires_in_hours is not None
+            else None
+        )
+        try:
+            inv, plaintext_code = create_invite(
+                resolved_engine,
+                created_by_user_id=ctx.user_id,
+                email=payload.email,
+                workspace_id=payload.workspace_id,
+                role=payload.role,
+                max_uses=payload.max_uses,
+                expires_at=expires_at,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return {
+            "invite": _serialize_invite(inv),
+            "invite_code": plaintext_code,
+        }
+
+    @app.post("/api/admin/invites/{invite_id}/revoke")
+    def api_admin_revoke_invite(
+        invite_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        require_instance_admin(ctx)
+        with open_system_session(resolved_engine, reason="admin revoke invite") as sys_session:
+            inv = sys_session.scalars(select(Invite).where(Invite.id == invite_id)).first()
+            if inv is None:
+                raise HTTPException(status_code=404, detail="Invite not found.")
+            now = utc_now()
+            inv.revoked_at = now
+            inv.updated_at = now
+            sys_session.commit()
+            return {"ok": True, "invite": _serialize_invite(inv)}
+
+    @app.get("/api/admin/quotas")
+    def api_admin_list_quotas(
+        workspace_id: str | None = Query(default=None),
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        require_instance_admin(ctx)
+        if workspace_id:
+            with open_workspace_session(resolved_engine, workspace_id) as ws_session:
+                rows = list(
+                    ws_session.scalars(
+                        select(WorkspaceRateLimit).order_by(WorkspaceRateLimit.category.asc())
+                    ).all()
+                )
+        else:
+            with open_system_session(resolved_engine, reason="admin list workspace quotas") as sys_session:
+                rows = list(
+                    sys_session.scalars(
+                        select(WorkspaceRateLimit).order_by(
+                            WorkspaceRateLimit.workspace_id.asc(),
+                            WorkspaceRateLimit.category.asc(),
+                        )
+                    ).all()
+                )
+        return {
+            "quotas": [
+                {
+                    "id": r.id,
+                    "workspace_id": r.workspace_id,
+                    "category": r.category,
+                    "max_requests": int(r.max_requests),
+                    "window_seconds": int(r.window_seconds),
+                    "updated_at": _iso_dt(r.updated_at),
+                }
+                for r in rows
+            ],
+            "hosted_defaults": {
+                RATE_LIMIT_CATEGORY_LLM: {
+                    "max_requests": default_llm_max,
+                    "window_seconds": default_llm_win,
+                },
+                RATE_LIMIT_CATEGORY_MAIL: {
+                    "max_requests": default_mail_max,
+                    "window_seconds": default_mail_win,
+                },
+            },
+        }
+
+    @app.put("/api/admin/quotas/{workspace_id}")
+    def api_admin_set_workspace_quota(
+        workspace_id: str,
+        payload: WorkspaceQuotaUpdateRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        require_instance_admin(ctx)
+        clean_cat = payload.category.strip()
+        if clean_cat not in VALID_RATE_LIMIT_CATEGORIES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported quota category {payload.category!r}; expected one of {VALID_RATE_LIMIT_CATEGORIES}.",
+            )
+        with open_system_session(resolved_engine, reason="admin verify workspace exists") as sys_session:
+            ws = sys_session.scalars(select(Workspace).where(Workspace.id == workspace_id)).first()
+            if ws is None:
+                raise HTTPException(status_code=404, detail="Target workspace not found.")
+
+        now = utc_now()
+        with open_workspace_session(resolved_engine, workspace_id) as ws_session:
+            existing = ws_session.scalars(
+                select(WorkspaceRateLimit).where(WorkspaceRateLimit.category == clean_cat)
+            ).first()
+            if existing is not None:
+                existing.max_requests = int(payload.max_requests)
+                existing.window_seconds = int(payload.window_seconds)
+                existing.updated_at = now
+                row = existing
+            else:
+                row = WorkspaceRateLimit(
+                    id=new_id(),
+                    workspace_id=workspace_id,
+                    category=clean_cat,
+                    max_requests=int(payload.max_requests),
+                    window_seconds=int(payload.window_seconds),
+                    created_at=now,
+                    updated_at=now,
+                )
+                ws_session.add(row)
+            _handle_db_commit(ws_session)
+            return {
+                "ok": True,
+                "quota": {
+                    "id": row.id,
+                    "workspace_id": row.workspace_id,
+                    "category": row.category,
+                    "max_requests": int(row.max_requests),
+                    "window_seconds": int(row.window_seconds),
+                    "updated_at": _iso_dt(row.updated_at),
+                },
+            }
 
     # -----------------------------------------------------------------------
     # Jobs inspection and DB-polled SSE (short-lived session per tick)

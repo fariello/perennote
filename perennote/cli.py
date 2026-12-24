@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 from . import backup as backup_mod
 from . import config as cfg_mod
 from . import db as db_mod
+from . import jobs as jobs_mod
 from . import mailer
 from . import migrate_proto
 from . import wsgi as wsgi_mod
@@ -75,6 +77,27 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8855)
 
+    p_wrk = sub.add_parser(
+        "worker",
+        help="Run the standalone hosted async job worker (PostgreSQL FOR UPDATE SKIP LOCKED).",
+    )
+    p_wrk.add_argument(
+        "--database-url",
+        default=None,
+        help="SQLAlchemy database URL (defaults to PERENNOTE_DATABASE_URL).",
+    )
+    p_wrk.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.5,
+        help="Idle poll interval in seconds (default: 0.5).",
+    )
+    p_wrk.add_argument(
+        "--once",
+        action="store_true",
+        help="Run startup stale-job recovery, drain currently due/queued jobs, and exit.",
+    )
+
     p_mig = sub.add_parser(
         "migrate-proto",
         help="Atomically migrate a prototype SQLite database and profile.json into a v1.0.0 database.",
@@ -115,6 +138,14 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+
+    if args.cmd == "worker":
+        return _run_worker_cli(
+            database_url=args.database_url,
+            data_dir=args.data_dir,
+            poll_interval=args.poll_interval,
+            once=args.once,
+        )
 
     if args.cmd == "migrate-proto":
         if args.source_db is not None:
@@ -182,6 +213,69 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     return 1
+
+
+def _run_worker_cli(
+    *,
+    database_url: str | None = None,
+    data_dir: Path | None = None,
+    poll_interval: float = 0.5,
+    once: bool = False,
+) -> int:
+    try:
+        summary = asyncio.run(
+            jobs_mod.run_standalone_worker(
+                database_url=database_url,
+                data_dir=data_dir,
+                poll_interval_seconds=poll_interval,
+                once=once,
+            )
+        )
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"[perennote-worker] fatal error: {exc}\n")
+        return 2
+    if once:
+        print(json.dumps(summary, indent=2))
+    return 0
+
+
+def worker_main(argv: list[str] | None = None) -> int:
+    """Standalone console entrypoint for ``perennote-worker``."""
+    parser = argparse.ArgumentParser(
+        prog="perennote-worker",
+        description="Perennote standalone hosted multi-tenant async job worker",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Private data directory (defaults to PERENNOTE_DATA_DIR or ./data).",
+    )
+    parser.add_argument(
+        "--database-url",
+        default=None,
+        help="SQLAlchemy database URL (defaults to PERENNOTE_DATABASE_URL).",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.5,
+        help="Idle poll interval in seconds (default: 0.5).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run startup stale-job recovery, drain currently due/queued jobs, and exit.",
+    )
+    args = parser.parse_args(argv)
+    return _run_worker_cli(
+        database_url=args.database_url,
+        data_dir=args.data_dir,
+        poll_interval=args.poll_interval,
+        once=args.once,
+    )
 
 
 if __name__ == "__main__":

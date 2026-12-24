@@ -21,16 +21,21 @@ dependencies = [
   "uvicorn[standard]>=0.30",
   "httpx>=0.27",
   "python-multipart>=0.0.18",
-  "pillow>=11.0,<13",
+  "pillow>=11.0,<14",
 ]
 
 [project.optional-dependencies]
+hosted = [
+  "psycopg[binary]>=3.2,<4",
+  "boto3>=1.35,<2",
+]
 ui-test = [
   "playwright>=1.40",
 ]
 
 [project.scripts]
 perennote = "perennote.cli:main"
+perennote-worker = "perennote.cli:worker_main"
 
 [tool.setuptools.packages.find]
 include = ["perennote*"]
