@@ -21,15 +21,17 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from starlette.routing import Match, Route
 
+from . import card_renderer
 from . import config as cfg_mod
 from . import mailer
+from . import media_pipeline
 from . import xlsx_io
 from .auth import (
     AuthAdapter,
@@ -55,6 +57,7 @@ from .jobs import (
 )
 from .mail_transport import MailTransportAdapter, MailTransportError, SMTPMailTransportAdapter
 from .media_store import (
+    BlobNotFoundError,
     LocalMediaStoreAdapter,
     MediaStoreAdapter,
     attach_blob_cleanup_hooks,
@@ -73,11 +76,15 @@ from .models import (
     Interaction,
     InteractionParticipant,
     LLMBackend,
+    MediaAsset,
     OccasionDate,
     Person,
     PersonChannel,
     ScheduledJob,
     SentMessage,
+    Signer,
+    SignerGroup,
+    SignerGroupMember,
     Workspace,
     WorkspaceCredential,
     new_id,
@@ -290,6 +297,7 @@ def _serialize_draft(d: CardDraft) -> dict[str, Any]:
         "household_id": d.household_id,
         "signer_group_id": d.signer_group_id,
         "photo_media_asset_id": d.photo_media_asset_id,
+        "media_asset_id": d.photo_media_asset_id,
         "photo_layout": d.photo_layout,
         "photo_caption": d.photo_caption,
         "occasion_type": d.occasion_type,
@@ -306,6 +314,81 @@ def _serialize_draft(d: CardDraft) -> dict[str, Any]:
         "created_at": _iso_dt(d.created_at),
         "updated_at": _iso_dt(d.updated_at),
     }
+
+
+def _serialize_media_asset(asset: MediaAsset) -> dict[str, Any]:
+    return {
+        "id": asset.id,
+        "workspace_id": asset.workspace_id,
+        "asset_kind": asset.asset_kind,
+        "blob_key": asset.blob_key,
+        "content_type": asset.content_type,
+        "byte_size": int(asset.byte_size or 0),
+        "width": asset.width,
+        "height": asset.height,
+        "sha256": asset.sha256,
+        "original_filename": asset.original_filename,
+        "alt_text": asset.alt_text,
+        "caption": asset.caption,
+        "content_url": f"api/media/{asset.id}",
+        "created_at": _iso_dt(asset.created_at),
+        "updated_at": _iso_dt(asset.updated_at),
+    }
+
+
+def _serialize_signer(signer: Signer) -> dict[str, Any]:
+    return {
+        "id": signer.id,
+        "workspace_id": signer.workspace_id,
+        "display_name": signer.display_name,
+        "signature_name": signer.signature_name,
+        "email": signer.email,
+        "title": signer.title,
+        "signature_media_asset_id": signer.signature_media_asset_id,
+        "footer_lines": _parse_json_list(signer.footer_lines_json),
+        "footer_links": _parse_json_list(signer.footer_links_json),
+        "created_at": _iso_dt(signer.created_at),
+        "updated_at": _iso_dt(signer.updated_at),
+    }
+
+
+def _serialize_signer_group(
+    group: SignerGroup,
+    members: list[tuple[SignerGroupMember, Signer | None]] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": group.id,
+        "workspace_id": group.workspace_id,
+        "name": group.name,
+        "slug": group.slug,
+        "closing_default": group.closing_default,
+        "non_signing_names": _parse_json_list(group.non_signing_names_json),
+        "footer_style": group.footer_style,
+        "footer_name": group.footer_name,
+        "footer_lines": _parse_json_list(group.footer_lines_json),
+        "footer_links": _parse_json_list(group.footer_links_json),
+        "style_notes_md": group.style_notes_md,
+        "is_default": bool(group.is_default),
+        "created_at": _iso_dt(group.created_at),
+        "updated_at": _iso_dt(group.updated_at),
+    }
+    if members is not None:
+        out["member_signer_ids"] = [row.signer_id for row, _ in members]
+        out["members"] = [
+            {
+                "id": row.id,
+                "signer_id": row.signer_id,
+                "position": int(row.position),
+                "display_name": signer.display_name if signer is not None else "",
+                "signature_name": signer.signature_name if signer is not None else "",
+                "title": signer.title if signer is not None else "",
+                "signature_media_asset_id": (
+                    signer.signature_media_asset_id if signer is not None else None
+                ),
+            }
+            for row, signer in members
+        ]
+    return out
 
 
 def _serialize_interaction(
@@ -766,6 +849,7 @@ class CardDraftCreate(BaseModel):
     household_id: str | None = None
     signer_group_id: str | None = None
     photo_media_asset_id: str | None = None
+    media_asset_id: str | None = None
     photo_layout: str = "none"
     photo_caption: str = ""
     occasion_type: str = "holiday"
@@ -790,6 +874,7 @@ class CardDraftUpdate(BaseModel):
     household_id: str | None = None
     signer_group_id: str | None = None
     photo_media_asset_id: str | None = None
+    media_asset_id: str | None = None
     photo_layout: str | None = None
     photo_caption: str | None = None
     occasion_type: str | None = None
@@ -803,6 +888,75 @@ class CardDraftUpdate(BaseModel):
     closing: str | None = None
     include_signature_image: bool | None = None
     footer_style: str | None = None
+
+
+class SignerCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(..., min_length=1, max_length=255)
+    signature_name: str = Field(default="", max_length=255)
+    email: str = Field(default="", max_length=320)
+    title: str = Field(default="", max_length=255)
+    signature_media_asset_id: str | None = None
+    footer_lines: list[str] = Field(default_factory=list)
+    footer_links: list[Any] = Field(default_factory=list)
+
+
+class SignerUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = Field(default=None, min_length=1, max_length=255)
+    signature_name: str | None = Field(default=None, max_length=255)
+    email: str | None = Field(default=None, max_length=320)
+    title: str | None = Field(default=None, max_length=255)
+    signature_media_asset_id: str | None = None
+    footer_lines: list[str] | None = None
+    footer_links: list[Any] | None = None
+
+
+class SignerGroupCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    slug: str = Field(default="", max_length=128)
+    closing_default: str = Field(default="Warmly,", max_length=255)
+    non_signing_names: list[str] = Field(default_factory=list)
+    footer_style: str = Field(default="personal", max_length=64)
+    footer_name: str = Field(default="", max_length=255)
+    footer_lines: list[str] = Field(default_factory=list)
+    footer_links: list[Any] = Field(default_factory=list)
+    style_notes_md: str = ""
+    is_default: bool = False
+    member_signer_ids: list[str] = Field(default_factory=list)
+
+
+class SignerGroupUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    slug: str | None = Field(default=None, max_length=128)
+    closing_default: str | None = Field(default=None, max_length=255)
+    non_signing_names: list[str] | None = None
+    footer_style: str | None = Field(default=None, max_length=64)
+    footer_name: str | None = Field(default=None, max_length=255)
+    footer_lines: list[str] | None = None
+    footer_links: list[Any] | None = None
+    style_notes_md: str | None = None
+    is_default: bool | None = None
+    member_signer_ids: list[str] | None = None
+
+
+class SignerGroupMembersReorder(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    member_signer_ids: list[str] = Field(default_factory=list)
+
+
+class MediaAssetUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    alt_text: str | None = None
+    caption: str | None = None
 
 
 class InteractionCreate(BaseModel):
@@ -833,8 +987,15 @@ class WorkspaceUpdate(BaseModel):
 class PreviewRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    draft_id: str | None = None
     note: dict[str, Any] | None = None
     from_email: str | None = None
+    signer_group_id: str | None = None
+    photo_media_asset_id: str | None = None
+    media_asset_id: str | None = None
+    photo_layout: str | None = None
+    photo_caption: str | None = None
+    omit_private_footer: bool = False
     template: str | None = None
     subject: str | None = None
     title: str | None = None
@@ -852,6 +1013,12 @@ class SendOrScheduleRequest(BaseModel):
     draft_id: str | None = None
     person_id: str | None = None
     household_id: str | None = None
+    signer_group_id: str | None = None
+    photo_media_asset_id: str | None = None
+    media_asset_id: str | None = None
+    photo_layout: str | None = None
+    photo_caption: str | None = None
+    omit_private_footer: bool = False
     mode: str = "live"
     send_at: str | None = None
     to: str | None = None
@@ -884,6 +1051,9 @@ def create_app(
     static_dist_dir: Path | str | None = None,
     sse_poll_interval: float = 0.25,
     max_xlsx_bytes: int = MAX_XLSX_UPLOAD_BYTES,
+    max_media_upload_bytes: int = media_pipeline.DEFAULT_MAX_RAW_UPLOAD_BYTES,
+    photo_max_bytes: int = media_pipeline.DEFAULT_PHOTO_MAX_BYTES,
+    signature_max_bytes: int = media_pipeline.DEFAULT_SIGNATURE_MAX_BYTES,
 ) -> FastAPI:
     """Create and wire the Perennote v1.0.0 FastAPI ASGI application."""
     paths = cfg_mod.PerennotePaths.from_data_dir(
@@ -1090,6 +1260,121 @@ def create_app(
             "templates": mailer.load_templates(paths.templates_dir, location=location),
         }
 
+    def _resolve_photo_asset_id_alias(
+        photo_media_asset_id: str | None,
+        media_asset_id: str | None,
+        *,
+        photo_set: bool = True,
+        media_set: bool = True,
+    ) -> tuple[bool, str | None]:
+        if photo_set and media_set:
+            if (
+                photo_media_asset_id is not None
+                and media_asset_id is not None
+                and photo_media_asset_id != media_asset_id
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Conflicting photo_media_asset_id and media_asset_id values provided.",
+                )
+            return True, photo_media_asset_id if photo_media_asset_id is not None else media_asset_id
+        if photo_set:
+            return True, photo_media_asset_id
+        if media_set:
+            return True, media_asset_id
+        return False, None
+
+    def _validate_workspace_signer_group(
+        session: WorkspaceScopedSession,
+        signer_group_id: str | None,
+    ) -> SignerGroup | None:
+        if not signer_group_id:
+            return None
+        group = session.scalars(select(SignerGroup).where(SignerGroup.id == signer_group_id)).first()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Signer group not found in workspace.")
+        return group
+
+    def _validate_workspace_media_asset(
+        session: WorkspaceScopedSession,
+        media_asset_id: str | None,
+    ) -> MediaAsset | None:
+        if not media_asset_id:
+            return None
+        asset = session.scalars(select(MediaAsset).where(MediaAsset.id == media_asset_id)).first()
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Media asset not found in workspace.")
+        return asset
+
+    def _load_signer_group_members_map(
+        session: WorkspaceScopedSession,
+        group_ids: list[str],
+    ) -> dict[str, list[tuple[SignerGroupMember, Signer | None]]]:
+        members_map: dict[str, list[tuple[SignerGroupMember, Signer | None]]] = {
+            gid: [] for gid in group_ids
+        }
+        if not group_ids:
+            return members_map
+        rows = list(
+            session.scalars(
+                select(SignerGroupMember)
+                .where(SignerGroupMember.signer_group_id.in_(group_ids))
+                .order_by(SignerGroupMember.position.asc(), SignerGroupMember.id.asc())
+            ).all()
+        )
+        sids = {r.signer_id for r in rows}
+        signers_by_id = (
+            {s.id: s for s in session.scalars(select(Signer).where(Signer.id.in_(sids))).all()}
+            if sids
+            else {}
+        )
+        for row in rows:
+            members_map.setdefault(row.signer_group_id, []).append(
+                (row, signers_by_id.get(row.signer_id))
+            )
+        return members_map
+
+    def _replace_signer_group_members(
+        session: WorkspaceScopedSession,
+        group_id: str,
+        member_signer_ids: list[str],
+    ) -> list[tuple[SignerGroupMember, Signer | None]]:
+        cleaned_ids = [str(sid).strip() for sid in member_signer_ids if str(sid).strip()]
+        if len(cleaned_ids) != len(set(cleaned_ids)):
+            raise HTTPException(
+                status_code=409,
+                detail="Duplicate signer_id in signer group members is not allowed.",
+            )
+        signers_by_id: dict[str, Signer] = {}
+        if cleaned_ids:
+            found = list(
+                session.scalars(select(Signer).where(Signer.id.in_(cleaned_ids))).all()
+            )
+            signers_by_id = {s.id: s for s in found}
+            if len(signers_by_id) != len(cleaned_ids):
+                raise HTTPException(
+                    status_code=404,
+                    detail="One or more member_signer_ids were not found in workspace.",
+                )
+        session.execute(
+            delete(SignerGroupMember).where(SignerGroupMember.signer_group_id == group_id)
+        )
+        session.flush()
+        now = utc_now()
+        created: list[tuple[SignerGroupMember, Signer | None]] = []
+        for idx, sid in enumerate(cleaned_ids):
+            member = SignerGroupMember(
+                workspace_id=session.workspace_id,
+                signer_group_id=group_id,
+                signer_id=sid,
+                position=idx,
+                created_at=now,
+            )
+            session.add(member)
+            created.append((member, signers_by_id.get(sid)))
+        session.flush()
+        return created
+
     @app.post("/api/preview")
     def api_preview(
         payload: PreviewRequest,
@@ -1101,7 +1386,65 @@ def create_app(
         location = str(profile.get("location") or "")
         raw_data = payload.model_dump(exclude_none=True)
         note_payload = raw_data.get("note") if isinstance(raw_data.get("note"), dict) else raw_data
+
+        draft: CardDraft | None = None
+        if payload.draft_id:
+            draft = session.scalars(select(CardDraft).where(CardDraft.id == payload.draft_id)).first()
+            if draft is None:
+                raise HTTPException(status_code=404, detail="Card draft not found.")
+
+        signer_group_id = (
+            payload.signer_group_id
+            if payload.signer_group_id is not None
+            else (
+                note_payload.get("signer_group_id")
+                if "signer_group_id" in note_payload
+                else (draft.signer_group_id if draft is not None else None)
+            )
+        )
+        raw_photo_id = (
+            payload.photo_media_asset_id
+            if payload.photo_media_asset_id is not None
+            else (
+                payload.media_asset_id
+                if payload.media_asset_id is not None
+                else (
+                    note_payload.get("photo_media_asset_id")
+                    if "photo_media_asset_id" in note_payload
+                    else (
+                        note_payload.get("media_asset_id")
+                        if "media_asset_id" in note_payload
+                        else (draft.photo_media_asset_id if draft is not None else None)
+                    )
+                )
+            )
+        )
+        photo_layout = (
+            payload.photo_layout
+            if payload.photo_layout is not None
+            else (
+                note_payload.get("photo_layout")
+                if "photo_layout" in note_payload
+                else (draft.photo_layout if draft is not None else "none")
+            )
+        )
+        photo_caption = (
+            payload.photo_caption
+            if payload.photo_caption is not None
+            else (
+                note_payload.get("photo_caption")
+                if "photo_caption" in note_payload
+                else (draft.photo_caption if draft is not None else "")
+            )
+        )
+
+        if signer_group_id:
+            _validate_workspace_signer_group(session, str(signer_group_id))
+        if raw_photo_id:
+            _validate_workspace_media_asset(session, str(raw_photo_id))
+
         try:
+            clean_layout = card_renderer.validate_photo_layout(str(photo_layout or "none"))
             note = mailer.normalize_note(
                 note_payload,
                 validate_slug_strict=False,
@@ -1113,24 +1456,465 @@ def create_app(
                 location=location,
             )
             from_email = str(raw_data.get("from_email") or profile.get("from_email") or "").strip()
-            linen_path = paths.assets_dir / "linen.png"
-            linen_uri = mailer.png_data_uri(linen_path) if linen_path.is_file() else None
-            emblem_name = template.get("style", {}).get("emblem_png")
-            emblem_path = mailer.resolve_emblem_path(emblem_name, paths.assets_dir)
-            emblem_uri = mailer.png_data_uri(emblem_path) if emblem_path else None
-            rendered_html = mailer.build_card_html(
+            signer_group_data = (
+                card_renderer.load_signer_group_render_data(
+                    session,
+                    str(signer_group_id),
+                    resolved_media_store,
+                )
+                if signer_group_id
+                else None
+            )
+            photo_data = (
+                card_renderer.load_photo_render_data(
+                    session,
+                    str(raw_photo_id),
+                    resolved_media_store,
+                    caption_override=str(photo_caption or ""),
+                )
+                if raw_photo_id and clean_layout != "none"
+                else None
+            )
+            return card_renderer.render_card_preview(
                 note,
                 template,
                 profile,
-                img_src=None,
-                paper_bg_src=linen_uri,
-                emblem_src=emblem_uri,
+                signer_group=signer_group_data,
+                photo=photo_data,
+                photo_layout=clean_layout,
+                photo_caption=str(photo_caption or ""),
                 from_email=from_email,
+                assets_dir=paths.assets_dir,
+                omit_private_footer=bool(payload.omit_private_footer),
             )
-            rendered_text = mailer.build_plain_text(note, profile, from_email=from_email)
-        except (FileNotFoundError, ValueError) as exc:
+        except card_renderer.UnsafeUrlError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except (FileNotFoundError, BlobNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        return {"html": rendered_html, "text": rendered_text}
+
+    # -----------------------------------------------------------------------
+    # Signers, SignerGroups, and MediaAssets
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/signers")
+    def api_list_signers(
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        rows = list(
+            session.scalars(select(Signer).order_by(Signer.display_name.asc(), Signer.id.asc())).all()
+        )
+        return {"signers": [_serialize_signer(s) for s in rows]}
+
+    @app.post("/api/signers", status_code=201)
+    def api_create_signer(
+        payload: SignerCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        if payload.signature_media_asset_id:
+            _validate_workspace_media_asset(session, payload.signature_media_asset_id)
+        try:
+            validated_links = card_renderer.validate_footer_links(
+                payload.footer_links,
+                field_name="footer_links",
+                allow_from_email_placeholder=True,
+            )
+        except card_renderer.UnsafeUrlError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        now = utc_now()
+        signer = Signer(
+            workspace_id=session.workspace_id,
+            display_name=payload.display_name.strip(),
+            signature_name=payload.signature_name.strip(),
+            email=payload.email.strip(),
+            title=payload.title.strip(),
+            signature_media_asset_id=payload.signature_media_asset_id,
+            footer_lines_json=json.dumps(
+                [str(line).strip() for line in payload.footer_lines if str(line).strip()],
+                ensure_ascii=False,
+            ),
+            footer_links_json=json.dumps(validated_links, ensure_ascii=False),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(signer)
+        _handle_db_commit(session)
+        return {"signer": _serialize_signer(signer)}
+
+    @app.get("/api/signers/{signer_id}")
+    def api_get_signer(
+        signer_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        signer = session.scalars(select(Signer).where(Signer.id == signer_id)).first()
+        if signer is None:
+            raise HTTPException(status_code=404, detail="Signer not found.")
+        return {"signer": _serialize_signer(signer)}
+
+    @app.patch("/api/signers/{signer_id}")
+    @app.put("/api/signers/{signer_id}")
+    def api_update_signer(
+        signer_id: str,
+        payload: SignerUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        signer = session.scalars(select(Signer).where(Signer.id == signer_id)).first()
+        if signer is None:
+            raise HTTPException(status_code=404, detail="Signer not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        if "signature_media_asset_id" in updates and updates["signature_media_asset_id"]:
+            _validate_workspace_media_asset(session, updates["signature_media_asset_id"])
+        if "footer_links" in updates:
+            try:
+                validated_links = card_renderer.validate_footer_links(
+                    updates["footer_links"],
+                    field_name="footer_links",
+                    allow_from_email_placeholder=True,
+                )
+            except card_renderer.UnsafeUrlError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            signer.footer_links_json = json.dumps(validated_links, ensure_ascii=False)
+            updates.pop("footer_links")
+        if "footer_lines" in updates:
+            signer.footer_lines_json = json.dumps(
+                [str(line).strip() for line in (updates.pop("footer_lines") or []) if str(line).strip()],
+                ensure_ascii=False,
+            )
+        for field_name, val in updates.items():
+            setattr(signer, field_name, val.strip() if isinstance(val, str) else val)
+        signer.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {"signer": _serialize_signer(signer)}
+
+    @app.delete("/api/signers/{signer_id}")
+    def api_delete_signer(
+        signer_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        signer = session.scalars(select(Signer).where(Signer.id == signer_id)).first()
+        if signer is None:
+            raise HTTPException(status_code=404, detail="Signer not found.")
+        session.delete(signer)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": signer_id}
+
+    @app.get("/api/signer-groups")
+    def api_list_signer_groups(
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        groups = list(
+            session.scalars(
+                select(SignerGroup).order_by(
+                    SignerGroup.is_default.desc(), SignerGroup.name.asc(), SignerGroup.id.asc()
+                )
+            ).all()
+        )
+        members_map = _load_signer_group_members_map(session, [g.id for g in groups])
+        return {
+            "signer_groups": [
+                _serialize_signer_group(g, members_map.get(g.id, [])) for g in groups
+            ]
+        }
+
+    @app.post("/api/signer-groups", status_code=201)
+    def api_create_signer_group(
+        payload: SignerGroupCreate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        try:
+            validated_links = card_renderer.validate_footer_links(
+                payload.footer_links,
+                field_name="footer_links",
+                allow_from_email_placeholder=True,
+            )
+        except card_renderer.UnsafeUrlError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        now = utc_now()
+        if payload.is_default:
+            for existing in session.scalars(
+                select(SignerGroup).where(SignerGroup.is_default.is_(True))
+            ).all():
+                existing.is_default = False
+                existing.updated_at = now
+
+        group = SignerGroup(
+            workspace_id=session.workspace_id,
+            name=payload.name.strip(),
+            slug=payload.slug.strip(),
+            closing_default=payload.closing_default.strip() or "Warmly,",
+            non_signing_names_json=json.dumps(
+                [str(n).strip() for n in payload.non_signing_names if str(n).strip()],
+                ensure_ascii=False,
+            ),
+            footer_style=payload.footer_style.strip() or "personal",
+            footer_name=payload.footer_name.strip(),
+            footer_lines_json=json.dumps(
+                [str(line).strip() for line in payload.footer_lines if str(line).strip()],
+                ensure_ascii=False,
+            ),
+            footer_links_json=json.dumps(validated_links, ensure_ascii=False),
+            style_notes_md=payload.style_notes_md,
+            is_default=bool(payload.is_default),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(group)
+        session.flush()
+
+        members = _replace_signer_group_members(session, group.id, payload.member_signer_ids)
+        _handle_db_commit(session)
+        return {"signer_group": _serialize_signer_group(group, members)}
+
+    @app.get("/api/signer-groups/{group_id}")
+    def api_get_signer_group(
+        group_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        group = session.scalars(select(SignerGroup).where(SignerGroup.id == group_id)).first()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Signer group not found.")
+        members_map = _load_signer_group_members_map(session, [group.id])
+        return {"signer_group": _serialize_signer_group(group, members_map.get(group.id, []))}
+
+    @app.patch("/api/signer-groups/{group_id}")
+    @app.put("/api/signer-groups/{group_id}")
+    def api_update_signer_group(
+        group_id: str,
+        payload: SignerGroupUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        group = session.scalars(select(SignerGroup).where(SignerGroup.id == group_id)).first()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Signer group not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        now = utc_now()
+
+        if "footer_links" in updates:
+            try:
+                validated_links = card_renderer.validate_footer_links(
+                    updates["footer_links"],
+                    field_name="footer_links",
+                    allow_from_email_placeholder=True,
+                )
+            except card_renderer.UnsafeUrlError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            group.footer_links_json = json.dumps(validated_links, ensure_ascii=False)
+            updates.pop("footer_links")
+
+        if "footer_lines" in updates:
+            group.footer_lines_json = json.dumps(
+                [str(line).strip() for line in (updates.pop("footer_lines") or []) if str(line).strip()],
+                ensure_ascii=False,
+            )
+        if "non_signing_names" in updates:
+            group.non_signing_names_json = json.dumps(
+                [str(n).strip() for n in (updates.pop("non_signing_names") or []) if str(n).strip()],
+                ensure_ascii=False,
+            )
+
+        member_signer_ids = updates.pop("member_signer_ids", None)
+        if updates.get("is_default") is True:
+            for existing in session.scalars(
+                select(SignerGroup).where(
+                    SignerGroup.id != group.id, SignerGroup.is_default.is_(True)
+                )
+            ).all():
+                existing.is_default = False
+                existing.updated_at = now
+
+        for field_name, val in updates.items():
+            if isinstance(val, str) and field_name != "style_notes_md":
+                setattr(group, field_name, val.strip())
+            else:
+                setattr(group, field_name, val)
+        group.updated_at = now
+
+        if member_signer_ids is not None:
+            members = _replace_signer_group_members(session, group.id, member_signer_ids)
+        else:
+            members = _load_signer_group_members_map(session, [group.id]).get(group.id, [])
+
+        _handle_db_commit(session)
+        return {"signer_group": _serialize_signer_group(group, members)}
+
+    @app.put("/api/signer-groups/{group_id}/members")
+    def api_reorder_signer_group_members(
+        group_id: str,
+        payload: SignerGroupMembersReorder,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        group = session.scalars(select(SignerGroup).where(SignerGroup.id == group_id)).first()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Signer group not found.")
+        members = _replace_signer_group_members(session, group.id, payload.member_signer_ids)
+        group.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {"signer_group": _serialize_signer_group(group, members)}
+
+    @app.delete("/api/signer-groups/{group_id}")
+    def api_delete_signer_group(
+        group_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        group = session.scalars(select(SignerGroup).where(SignerGroup.id == group_id)).first()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Signer group not found.")
+        session.execute(
+            delete(SignerGroupMember).where(SignerGroupMember.signer_group_id == group.id)
+        )
+        session.delete(group)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": group_id}
+
+    @app.get("/api/media")
+    def api_list_media_assets(
+        asset_kind: str = "",
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(MediaAsset).order_by(MediaAsset.created_at.desc(), MediaAsset.id.asc())
+        if asset_kind.strip():
+            stmt = stmt.where(MediaAsset.asset_kind == asset_kind.strip().lower())
+        rows = list(session.scalars(stmt).all())
+        return {"media_assets": [_serialize_media_asset(a) for a in rows]}
+
+    @app.post("/api/media", status_code=201)
+    async def api_upload_media_asset(
+        file: UploadFile = File(...),
+        asset_kind: str = Form("photo"),
+        alt_text: str = Form(""),
+        caption: str = Form(""),
+        crop_x: float | None = Form(None),
+        crop_y: float | None = Form(None),
+        crop_w: float | None = Form(None),
+        crop_h: float | None = Form(None),
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        try:
+            raw_buf = await media_pipeline.read_upload_bounded_async(
+                file,
+                max_bytes=max_media_upload_bytes,
+            )
+        except media_pipeline.MediaPipelineError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+        asset_id = new_id()
+        orig_name = Path(file.filename or "").name[:255]
+
+        def _process_and_store() -> dict[str, Any]:
+            blob_key: str | None = None
+            try:
+                blob_key, sanitized = media_pipeline.ingest_media_blob(
+                    resolved_media_store,
+                    ctx.workspace_id,
+                    raw_buf,
+                    asset_kind=asset_kind,
+                    asset_id=asset_id,
+                    max_raw_bytes=max_media_upload_bytes,
+                    photo_max_bytes=photo_max_bytes,
+                    signature_max_bytes=signature_max_bytes,
+                    crop_x=crop_x,
+                    crop_y=crop_y,
+                    crop_w=crop_w,
+                    crop_h=crop_h,
+                )
+            except media_pipeline.MediaPipelineError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+            finally:
+                raw_buf.clear()
+
+            now = utc_now()
+            try:
+                with open_workspace_session(resolved_engine, ctx.workspace_id) as session:
+                    asset = MediaAsset(
+                        id=asset_id,
+                        workspace_id=session.workspace_id,
+                        asset_kind=sanitized.asset_kind,
+                        blob_key=blob_key,
+                        content_type=sanitized.content_type,
+                        byte_size=sanitized.byte_size,
+                        width=sanitized.width,
+                        height=sanitized.height,
+                        sha256=sanitized.sha256,
+                        original_filename=orig_name,
+                        alt_text=alt_text.strip(),
+                        caption=caption.strip(),
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(asset)
+                    _handle_db_commit(session)
+                    return {"media_asset": _serialize_media_asset(asset)}
+            except Exception:
+                if blob_key:
+                    try:
+                        resolved_media_store.delete_blob(ctx.workspace_id, blob_key)
+                    except Exception:
+                        pass
+                raise
+
+        return await asyncio.to_thread(_process_and_store)
+
+    @app.get("/api/media/{media_id}")
+    def api_get_media_content(
+        media_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> Response:
+        asset = session.scalars(select(MediaAsset).where(MediaAsset.id == media_id)).first()
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Media asset not found.")
+        try:
+            blob_bytes = resolved_media_store.get_blob(session.workspace_id, asset.blob_key)
+        except BlobNotFoundError:
+            raise HTTPException(status_code=404, detail="Media blob not found.") from None
+        return Response(
+            content=blob_bytes,
+            media_type=asset.content_type or "application/octet-stream",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/media/{media_id}/meta")
+    def api_get_media_metadata(
+        media_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        asset = session.scalars(select(MediaAsset).where(MediaAsset.id == media_id)).first()
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Media asset not found.")
+        return {"media_asset": _serialize_media_asset(asset)}
+
+    @app.patch("/api/media/{media_id}")
+    def api_update_media_metadata(
+        media_id: str,
+        payload: MediaAssetUpdate,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        asset = session.scalars(select(MediaAsset).where(MediaAsset.id == media_id)).first()
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Media asset not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        for field_name, val in updates.items():
+            setattr(asset, field_name, val.strip() if isinstance(val, str) else val)
+        asset.updated_at = utc_now()
+        _handle_db_commit(session)
+        return {"media_asset": _serialize_media_asset(asset)}
+
+    @app.delete("/api/media/{media_id}")
+    def api_delete_media_asset(
+        media_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        asset = session.scalars(select(MediaAsset).where(MediaAsset.id == media_id)).first()
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Media asset not found.")
+        # Rely strictly on commit-safe attach_blob_cleanup_hooks; never delete blob before commit.
+        session.delete(asset)
+        _handle_db_commit(session)
+        return {"deleted": True, "id": media_id}
 
     # -----------------------------------------------------------------------
     # People and PersonChannels
@@ -2218,6 +3002,22 @@ def create_app(
         if payload.household_id:
             if session.scalars(select(Household).where(Household.id == payload.household_id)).first() is None:
                 raise HTTPException(status_code=404, detail="Household not found in workspace.")
+        if payload.signer_group_id:
+            _validate_workspace_signer_group(session, payload.signer_group_id)
+
+        fields_set = payload.model_fields_set
+        _, resolved_photo_id = _resolve_photo_asset_id_alias(
+            payload.photo_media_asset_id,
+            payload.media_asset_id,
+            photo_set="photo_media_asset_id" in fields_set,
+            media_set="media_asset_id" in fields_set,
+        )
+        if resolved_photo_id:
+            _validate_workspace_media_asset(session, resolved_photo_id)
+        try:
+            clean_layout = card_renderer.validate_photo_layout(payload.photo_layout)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
 
         if payload.to_addrs is None:
             to_addrs = _default_to_addrs_for_target(
@@ -2236,8 +3036,8 @@ def create_app(
             person_id=payload.person_id,
             household_id=payload.household_id,
             signer_group_id=payload.signer_group_id,
-            photo_media_asset_id=payload.photo_media_asset_id,
-            photo_layout=payload.photo_layout,
+            photo_media_asset_id=resolved_photo_id,
+            photo_layout=clean_layout,
             photo_caption=payload.photo_caption,
             occasion_type=payload.occasion_type.strip() or "holiday",
             template=payload.template.strip() or "holiday-classic",
@@ -2287,6 +3087,27 @@ def create_app(
         if "household_id" in updates and updates["household_id"]:
             if session.scalars(select(Household).where(Household.id == updates["household_id"])).first() is None:
                 raise HTTPException(status_code=404, detail="Household not found in workspace.")
+        if "signer_group_id" in updates and updates["signer_group_id"]:
+            _validate_workspace_signer_group(session, updates["signer_group_id"])
+
+        photo_set = "photo_media_asset_id" in updates
+        media_set = "media_asset_id" in updates
+        if photo_set or media_set:
+            _, resolved_photo_id = _resolve_photo_asset_id_alias(
+                updates.pop("photo_media_asset_id", None),
+                updates.pop("media_asset_id", None),
+                photo_set=photo_set,
+                media_set=media_set,
+            )
+            if resolved_photo_id:
+                _validate_workspace_media_asset(session, resolved_photo_id)
+            draft.photo_media_asset_id = resolved_photo_id
+
+        if "photo_layout" in updates:
+            try:
+                updates["photo_layout"] = card_renderer.validate_photo_layout(updates["photo_layout"])
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
 
         for field_name, val in updates.items():
             if field_name == "to_addrs":
@@ -2497,10 +3318,61 @@ def create_app(
         else:
             raise HTTPException(status_code=422, detail="Either draft_id or note payload is required.")
 
+        signer_group_id = (
+            payload.signer_group_id
+            if payload.signer_group_id is not None
+            else (
+                raw_note.get("signer_group_id")
+                if "signer_group_id" in raw_note
+                else (draft.signer_group_id if draft is not None else None)
+            )
+        )
+        photo_media_asset_id = (
+            payload.photo_media_asset_id
+            if payload.photo_media_asset_id is not None
+            else (
+                payload.media_asset_id
+                if payload.media_asset_id is not None
+                else (
+                    raw_note.get("photo_media_asset_id")
+                    if "photo_media_asset_id" in raw_note
+                    else (
+                        raw_note.get("media_asset_id")
+                        if "media_asset_id" in raw_note
+                        else (draft.photo_media_asset_id if draft is not None else None)
+                    )
+                )
+            )
+        )
+        photo_layout = (
+            payload.photo_layout
+            if payload.photo_layout is not None
+            else (
+                raw_note.get("photo_layout")
+                if "photo_layout" in raw_note
+                else (draft.photo_layout if draft is not None else "none")
+            )
+        )
+        photo_caption = (
+            payload.photo_caption
+            if payload.photo_caption is not None
+            else (
+                raw_note.get("photo_caption")
+                if "photo_caption" in raw_note
+                else (draft.photo_caption if draft is not None else "")
+            )
+        )
+
+        if signer_group_id:
+            _validate_workspace_signer_group(session, str(signer_group_id))
+        if photo_media_asset_id:
+            _validate_workspace_media_asset(session, str(photo_media_asset_id))
+
         from_email = str(payload.from_email or profile.get("from_email") or "").strip()
         from_name = str(payload.from_name or profile.get("from_name") or "").strip()
 
         try:
+            clean_layout = card_renderer.validate_photo_layout(str(photo_layout or "none"))
             note = mailer.normalize_note(
                 raw_note,
                 validate_slug_strict=False,
@@ -2530,21 +3402,43 @@ def create_app(
                 else:
                     raise ValueError("Recipient email address is required for live send.")
             bcc_addrs = mailer.parse_email_list(payload.bcc, "bcc")
-            formatted_recipients = [mailer.format_recipient_header(a, "to") for a in addr_list]
-            msg = mailer.build_message(
+            signer_group_data = (
+                card_renderer.load_signer_group_render_data(
+                    session,
+                    str(signer_group_id),
+                    resolved_media_store,
+                )
+                if signer_group_id
+                else None
+            )
+            photo_data = (
+                card_renderer.load_photo_render_data(
+                    session,
+                    str(photo_media_asset_id),
+                    resolved_media_store,
+                    caption_override=str(photo_caption or ""),
+                )
+                if photo_media_asset_id and clean_layout != "none"
+                else None
+            )
+            msg = card_renderer.build_card_message(
                 note,
                 template,
                 profile,
-                to_addr=formatted_recipients[0],
+                to_addrs=addr_list,
                 from_email=from_email,
                 from_name=from_name,
-                signature_png=cfg_mod.resolve_signature_png(paths, profile),
+                signer_group=signer_group_data,
+                photo=photo_data,
+                photo_layout=clean_layout,
+                photo_caption=str(photo_caption or ""),
+                fallback_signature_png=cfg_mod.resolve_signature_png(paths, profile),
                 assets_dir=paths.assets_dir,
+                omit_private_footer=bool(payload.omit_private_footer),
             )
-            if len(formatted_recipients) > 1:
-                del msg["To"]
-                msg["To"] = ", ".join(formatted_recipients)
-        except (FileNotFoundError, ValueError) as exc:
+        except card_renderer.UnsafeUrlError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except (FileNotFoundError, BlobNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
         return msg, note, template["id"], from_email, from_name, bcc_addrs, draft, person_id, household_id

@@ -12,6 +12,8 @@ import type {
   HouseholdPayload,
   Interaction,
   InteractionCreatePayload,
+  MediaAsset,
+  MediaAssetKind,
   OccasionDate,
   OccasionDateInput,
   Person,
@@ -22,6 +24,10 @@ import type {
   ScheduledJob,
   SendOrSchedulePayload,
   SentMessage,
+  Signer,
+  SignerGroup,
+  SignerGroupPayload,
+  SignerPayload,
   StudioConfig,
   TodayUpcomingResponse,
   WorkspaceUpdatePayload,
@@ -60,6 +66,16 @@ function formatFriendlyHttpError(status: number, detail: string): string {
     return cleanDetail
       ? `Access or CSRF check refused (HTTP 403): ${cleanDetail}`
       : "Request refused (HTTP 403). Reload the page to refresh your session and CSRF token.";
+  }
+  if (status === 413) {
+    return cleanDetail
+      ? `File too large (HTTP 413): ${cleanDetail}`
+      : "Uploaded file exceeds the maximum allowed size (HTTP 413).";
+  }
+  if (status === 415) {
+    return cleanDetail
+      ? `Unsupported media type (HTTP 415): ${cleanDetail}`
+      : "Unsupported file format (HTTP 415). Only JPEG, PNG, and WebP images are accepted.";
   }
   if (status === 422) {
     return cleanDetail
@@ -618,6 +634,142 @@ class PerennoteApiClient {
       { query: params },
     );
     return res.sent_messages;
+  }
+
+  // Signers, Signer Groups, and Media Library
+  async listSigners(): Promise<Signer[]> {
+    const res = await this.request<{ signers: Signer[] }>("api/signers");
+    return res.signers;
+  }
+
+  async createSigner(payload: SignerPayload): Promise<Signer> {
+    const res = await this.request<{ signer: Signer }>("api/signers", {
+      method: "POST",
+      body: payload,
+    });
+    return res.signer;
+  }
+
+  async updateSigner(signerId: string, payload: SignerPayload): Promise<Signer> {
+    const res = await this.request<{ signer: Signer }>(
+      `api/signers/${encodeURIComponent(signerId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.signer;
+  }
+
+  async deleteSigner(signerId: string): Promise<void> {
+    await this.request(`api/signers/${encodeURIComponent(signerId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async listSignerGroups(): Promise<SignerGroup[]> {
+    const res = await this.request<{ signer_groups: SignerGroup[] }>("api/signer-groups");
+    return res.signer_groups;
+  }
+
+  async createSignerGroup(payload: SignerGroupPayload): Promise<SignerGroup> {
+    const res = await this.request<{ signer_group: SignerGroup }>("api/signer-groups", {
+      method: "POST",
+      body: payload,
+    });
+    return res.signer_group;
+  }
+
+  async updateSignerGroup(
+    groupId: string,
+    payload: SignerGroupPayload,
+  ): Promise<SignerGroup> {
+    const res = await this.request<{ signer_group: SignerGroup }>(
+      `api/signer-groups/${encodeURIComponent(groupId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.signer_group;
+  }
+
+  async reorderSignerGroupMembers(
+    groupId: string,
+    memberSignerIds: string[],
+  ): Promise<SignerGroup> {
+    const res = await this.request<{ signer_group: SignerGroup }>(
+      `api/signer-groups/${encodeURIComponent(groupId)}/members`,
+      {
+        method: "PUT",
+        body: { member_signer_ids: memberSignerIds },
+      },
+    );
+    return res.signer_group;
+  }
+
+  async deleteSignerGroup(groupId: string): Promise<void> {
+    await this.request(`api/signer-groups/${encodeURIComponent(groupId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async listMediaAssets(assetKind?: MediaAssetKind | ""): Promise<MediaAsset[]> {
+    const res = await this.request<{ media_assets: MediaAsset[] }>("api/media", {
+      query: assetKind ? { asset_kind: assetKind } : undefined,
+    });
+    return res.media_assets;
+  }
+
+  async uploadMediaAsset(
+    file: File,
+    opts: {
+      asset_kind: MediaAssetKind;
+      alt_text?: string;
+      caption?: string;
+      crop?: { x: number; y: number; w: number; h: number } | null;
+    },
+  ): Promise<MediaAsset> {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("asset_kind", opts.asset_kind);
+    if (opts.alt_text !== undefined) {
+      form.append("alt_text", opts.alt_text);
+    }
+    if (opts.caption !== undefined) {
+      form.append("caption", opts.caption);
+    }
+    if (opts.crop) {
+      form.append("crop_x", String(Math.round(opts.crop.x)));
+      form.append("crop_y", String(Math.round(opts.crop.y)));
+      form.append("crop_w", String(Math.round(opts.crop.w)));
+      form.append("crop_h", String(Math.round(opts.crop.h)));
+    }
+    const res = await this.request<{ media_asset: MediaAsset }>("api/media", {
+      method: "POST",
+      body: form,
+    });
+    return res.media_asset;
+  }
+
+  async updateMediaAsset(
+    mediaId: string,
+    payload: { alt_text?: string; caption?: string },
+  ): Promise<MediaAsset> {
+    const res = await this.request<{ media_asset: MediaAsset }>(
+      `api/media/${encodeURIComponent(mediaId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+    return res.media_asset;
+  }
+
+  async deleteMediaAsset(mediaId: string): Promise<void> {
+    await this.request(`api/media/${encodeURIComponent(mediaId)}`, {
+      method: "DELETE",
+    });
   }
 
   // .xlsx Import & Export

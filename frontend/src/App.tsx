@@ -4,7 +4,9 @@ import type {
   Campaign,
   CampaignItem,
   Household,
+  MediaAsset,
   Person,
+  SignerGroup,
   StudioConfig,
   StudioViewId,
 } from "./types/api";
@@ -15,6 +17,7 @@ import { HouseholdsView } from "./views/HouseholdsView";
 import { TodayUpcomingView } from "./views/TodayUpcomingView";
 import { CampaignsView } from "./views/CampaignsView";
 import { ComposerLaunchContext, ComposerView } from "./views/ComposerView";
+import { SignersMediaView } from "./views/SignersMediaView";
 import { TimelineView } from "./views/TimelineView";
 import { SettingsView } from "./views/SettingsView";
 
@@ -25,6 +28,7 @@ const NAV_ITEMS: Array<{ id: StudioViewId; label: string }> = [
   { id: "households", label: "Households" },
   { id: "campaigns", label: "Campaigns" },
   { id: "composer", label: "Composer" },
+  { id: "signers", label: "Signers & Media" },
   { id: "timeline", label: "Timeline" },
   { id: "settings", label: "Settings" },
 ];
@@ -35,6 +39,8 @@ export const App: React.FC = () => {
   const [people, setPeople] = useState<Person[]>([]);
   const [households, setHouseholds] = useState<Household[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [signerGroups, setSignerGroups] = useState<SignerGroup[]>([]);
+  const [mediaAssets, setMediaAssets] = useState<MediaAsset[]>([]);
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
   const [timelinePersonId, setTimelinePersonId] = useState<string | null>(null);
   const [composerLaunch, setComposerLaunch] = useState<ComposerLaunchContext | null>(null);
@@ -68,20 +74,33 @@ export const App: React.FC = () => {
     setCampaigns(list);
   }, []);
 
+  const loadSignersAndMedia = useCallback(async () => {
+    const [groupsList, mediaList] = await Promise.all([
+      apiClient.listSignerGroups(),
+      apiClient.listMediaAssets(),
+    ]);
+    setSignerGroups(groupsList);
+    setMediaAssets(mediaList);
+  }, []);
+
   const bootstrap = useCallback(async () => {
     setBootLoading(true);
     setBootError(null);
     try {
       const cfg = await apiClient.getConfig();
       setConfig(cfg);
-      const [peopleList, householdList, campaignList] = await Promise.all([
+      const [peopleList, householdList, campaignList, groupsList, mediaList] = await Promise.all([
         apiClient.listPeople(),
         apiClient.listHouseholds(),
         apiClient.listCampaigns(),
+        apiClient.listSignerGroups(),
+        apiClient.listMediaAssets(),
       ]);
       setPeople(peopleList);
       setHouseholds(householdList);
       setCampaigns(campaignList);
+      setSignerGroups(groupsList);
+      setMediaAssets(mediaList);
       setSelectedPersonId((prev) =>
         prev && peopleList.some((p) => p.id === prev) ? prev : peopleList[0]?.id || null,
       );
@@ -302,11 +321,23 @@ export const App: React.FC = () => {
                 config={config}
                 people={people}
                 households={households}
+                signerGroups={signerGroups}
+                mediaAssets={mediaAssets}
                 launchContext={composerLaunch}
                 onOpenSettings={() => setActiveView("settings")}
+                onOpenSignersMedia={() => setActiveView("signers")}
                 onActivityChanged={async () => {
                   await Promise.all([loadPeople(), loadCampaigns()]);
                 }}
+                onNotify={notify}
+              />
+            ) : null}
+
+            {activeView === "signers" ? (
+              <SignersMediaView
+                signerGroups={signerGroups}
+                mediaAssets={mediaAssets}
+                onDataChanged={loadSignersAndMedia}
                 onNotify={notify}
               />
             ) : null}

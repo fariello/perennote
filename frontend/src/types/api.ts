@@ -365,6 +365,10 @@ export interface CardDraftPayload {
   campaign_item_id?: string | null;
   person_id?: string | null;
   household_id?: string | null;
+  signer_group_id?: string | null;
+  photo_media_asset_id?: string | null;
+  photo_layout?: PhotoLayout;
+  photo_caption?: string;
   occasion_type?: string;
   template?: string;
   to_addrs?: string[];
@@ -376,6 +380,101 @@ export interface CardDraftPayload {
   closing?: string;
   include_signature_image?: boolean;
   footer_style?: string;
+}
+
+export type MediaAssetKind = "photo" | "signature";
+
+export type PhotoLayout = "none" | "top_banner" | "framed_inset" | "bottom_keepsake";
+
+export interface FooterLinkItem {
+  label: string;
+  href: string;
+  underline?: boolean;
+}
+
+export interface MediaAsset {
+  id: string;
+  workspace_id: string;
+  asset_kind: string;
+  blob_key: string;
+  content_type: string;
+  byte_size: number;
+  width: number | null;
+  height: number | null;
+  sha256: string;
+  original_filename: string;
+  alt_text: string;
+  caption: string;
+  content_url: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface Signer {
+  id: string;
+  workspace_id: string;
+  display_name: string;
+  signature_name: string;
+  email: string;
+  title: string;
+  signature_media_asset_id: string | null;
+  footer_lines: string[];
+  footer_links: FooterLinkItem[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface SignerPayload {
+  display_name?: string;
+  signature_name?: string;
+  email?: string;
+  title?: string;
+  signature_media_asset_id?: string | null;
+  footer_lines?: string[];
+  footer_links?: FooterLinkItem[];
+}
+
+export interface SignerGroupMemberSummary {
+  id: string;
+  signer_id: string;
+  position: number;
+  display_name: string;
+  signature_name: string;
+  title: string;
+  signature_media_asset_id: string | null;
+}
+
+export interface SignerGroup {
+  id: string;
+  workspace_id: string;
+  name: string;
+  slug: string;
+  closing_default: string;
+  non_signing_names: string[];
+  footer_style: string;
+  footer_name: string;
+  footer_lines: string[];
+  footer_links: FooterLinkItem[];
+  style_notes_md: string;
+  is_default: boolean;
+  member_signer_ids: string[];
+  members: SignerGroupMemberSummary[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface SignerGroupPayload {
+  name?: string;
+  slug?: string;
+  closing_default?: string;
+  non_signing_names?: string[];
+  footer_style?: string;
+  footer_name?: string;
+  footer_lines?: string[];
+  footer_links?: FooterLinkItem[];
+  style_notes_md?: string;
+  is_default?: boolean;
+  member_signer_ids?: string[];
 }
 
 export interface InteractionParticipantItem {
@@ -465,6 +564,11 @@ export interface SendOrSchedulePayload {
   draft_id?: string | null;
   person_id?: string | null;
   household_id?: string | null;
+  signer_group_id?: string | null;
+  photo_media_asset_id?: string | null;
+  photo_layout?: PhotoLayout;
+  photo_caption?: string;
+  omit_private_footer?: boolean;
   mode?: "live" | "test";
   send_at?: string | null;
   to?: string | null;
@@ -475,6 +579,10 @@ export interface SendOrSchedulePayload {
   note?: {
     slug?: string;
     template?: string;
+    signer_group_id?: string | null;
+    photo_media_asset_id?: string | null;
+    photo_layout?: PhotoLayout;
+    photo_caption?: string;
     subject?: string;
     title?: string;
     subtitle?: string;
@@ -508,5 +616,6 @@ export type StudioViewId =
   | "households"
   | "campaigns"
   | "composer"
+  | "signers"
   | "timeline"
   | "settings";

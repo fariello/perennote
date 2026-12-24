@@ -3,8 +3,11 @@ import { ApiError, apiClient } from "../api/client";
 import type {
   CardDraft,
   Household,
+  MediaAsset,
   Person,
+  PhotoLayout,
   ScheduledJob,
+  SignerGroup,
   StudioConfig,
 } from "../types/api";
 import { getPrimaryEmail } from "../utils/searchIndex";
@@ -25,8 +28,11 @@ interface ComposerViewProps {
   config: StudioConfig | null;
   people: Person[];
   households: Household[];
+  signerGroups: SignerGroup[];
+  mediaAssets: MediaAsset[];
   launchContext: ComposerLaunchContext | null;
   onOpenSettings: () => void;
+  onOpenSignersMedia: () => void;
   onActivityChanged: () => Promise<void>;
   onNotify: (kind: "ok" | "err" | "warn" | "info", text: string) => void;
 }
@@ -49,8 +55,11 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   config,
   people,
   households,
+  signerGroups,
+  mediaAssets,
   launchContext,
   onOpenSettings,
+  onOpenSignersMedia,
   onActivityChanged,
   onNotify,
 }) => {
@@ -65,6 +74,10 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   const [campaignItemId, setCampaignItemId] = useState<string | null>(null);
   const [targetKind, setTargetKind] = useState<"person" | "household">("person");
   const [targetId, setTargetId] = useState("");
+  const [signerGroupId, setSignerGroupId] = useState<string>("");
+  const [photoMediaAssetId, setPhotoMediaAssetId] = useState<string>("");
+  const [photoLayout, setPhotoLayout] = useState<PhotoLayout>("none");
+  const [photoCaption, setPhotoCaption] = useState("");
   const [occasionType, setOccasionType] = useState("personal");
   const [templateId, setTemplateId] = useState("holiday-classic");
   const [footerStyle, setFooterStyle] = useState("personal");
@@ -158,6 +171,10 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
       setTargetKind("person");
       setTargetId(d.person_id || "");
     }
+    setSignerGroupId(d.signer_group_id || "");
+    setPhotoMediaAssetId(d.photo_media_asset_id || "");
+    setPhotoLayout((d.photo_layout as PhotoLayout) || "none");
+    setPhotoCaption(d.photo_caption || "");
     setOccasionType(d.occasion_type || "personal");
     setTemplateId(d.template || "holiday-classic");
     setFooterStyle(d.footer_style || "personal");
@@ -170,6 +187,16 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
     setBodyText(d.paragraphs.join("\n\n"));
     setClosing(d.closing || "Warmly,");
   }, []);
+
+  const defaultSignerGroup = useMemo(
+    () => signerGroups.find((g) => g.is_default) || null,
+    [signerGroups],
+  );
+
+  const photoAssets = useMemo(
+    () => mediaAssets.filter((a) => a.asset_kind === "photo"),
+    [mediaAssets],
+  );
 
   const startFreshAdHocDraft = useCallback(
     (opts?: {
@@ -191,9 +218,13 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
       setCampaignItemId(opts?.campaignItemId ?? null);
       setTargetKind(kind);
       setTargetId(id);
+      setSignerGroupId(defaultSignerGroup?.id || "");
+      setPhotoMediaAssetId("");
+      setPhotoLayout("none");
+      setPhotoCaption("");
       setOccasionType(opts?.occasion || "personal");
       setTemplateId(chosenTemplateId);
-      setFooterStyle(config?.default_footer || "personal");
+      setFooterStyle(defaultSignerGroup?.footer_style || config?.default_footer || "personal");
       setIncludeSignature(true);
       setToAddrsText(emails.join(", "));
       setSubject(tmpl?.default_subject || "Warm regards");
@@ -201,9 +232,9 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
       setSubtitle(tmpl?.default_subtitle || "");
       setSalutation(salutationName ? `Dear ${salutationName},` : "Hello,");
       setBodyText(opts?.noteIdea || "Hope this note finds you well.");
-      setClosing(tmpl?.default_closing || "Warmly,");
+      setClosing(defaultSignerGroup?.closing_default || tmpl?.default_closing || "Warmly,");
     },
-    [config, people, households, defaultEmailsForTarget],
+    [config, people, households, defaultSignerGroup, defaultEmailsForTarget],
   );
 
   // React to launchContext from People / Households / Today / Campaigns
@@ -247,6 +278,10 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   const buildNotePayload = useCallback(
     () => ({
       template: templateId,
+      signer_group_id: signerGroupId || null,
+      photo_media_asset_id: photoMediaAssetId || null,
+      photo_layout: photoMediaAssetId ? photoLayout : ("none" as PhotoLayout),
+      photo_caption: photoCaption,
       subject: subject || "Warm regards",
       title: title || "Warm Regards",
       subtitle,
@@ -256,7 +291,21 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
       include_signature_image: includeSignature,
       footer_style: footerStyle,
     }),
-    [templateId, subject, title, subtitle, salutation, bodyText, closing, includeSignature, footerStyle],
+    [
+      templateId,
+      signerGroupId,
+      photoMediaAssetId,
+      photoLayout,
+      photoCaption,
+      subject,
+      title,
+      subtitle,
+      salutation,
+      bodyText,
+      closing,
+      includeSignature,
+      footerStyle,
+    ],
   );
 
   const refreshPreview = useCallback(async () => {
@@ -269,6 +318,10 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
       const res = await apiClient.previewCard(
         {
           note: buildNotePayload(),
+          signer_group_id: signerGroupId || undefined,
+          photo_media_asset_id: photoMediaAssetId || undefined,
+          photo_layout: photoMediaAssetId ? photoLayout : "none",
+          photo_caption: photoCaption,
           from_email: config?.from_email || undefined,
         },
         controller.signal,
@@ -285,7 +338,14 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
     } finally {
       setPreviewLoading(false);
     }
-  }, [buildNotePayload, config?.from_email]);
+  }, [
+    buildNotePayload,
+    signerGroupId,
+    photoMediaAssetId,
+    photoLayout,
+    photoCaption,
+    config?.from_email,
+  ]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -305,6 +365,10 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
         campaign_item_id: campaignItemId,
         person_id: targetKind === "person" ? targetId : null,
         household_id: targetKind === "household" ? targetId : null,
+        signer_group_id: signerGroupId || null,
+        photo_media_asset_id: photoMediaAssetId || null,
+        photo_layout: photoMediaAssetId ? photoLayout : ("none" as PhotoLayout),
+        photo_caption: photoCaption,
         occasion_type: occasionType,
         template: templateId,
         to_addrs: parseToAddrsText(toAddrsText),
@@ -373,6 +437,10 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
         draft_id: saved?.id || activeDraftId || undefined,
         person_id: targetKind === "person" ? targetId || undefined : undefined,
         household_id: targetKind === "household" ? targetId || undefined : undefined,
+        signer_group_id: signerGroupId || undefined,
+        photo_media_asset_id: photoMediaAssetId || undefined,
+        photo_layout: photoMediaAssetId ? photoLayout : "none",
+        photo_caption: photoCaption,
         mode: opts.mode,
         to_addrs: opts.mode === "live" ? recipients : undefined,
         bcc: opts.bcc.trim() || undefined,
@@ -412,6 +480,10 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
         draft_id: saved?.id || activeDraftId || undefined,
         person_id: targetKind === "person" ? targetId || undefined : undefined,
         household_id: targetKind === "household" ? targetId || undefined : undefined,
+        signer_group_id: signerGroupId || undefined,
+        photo_media_asset_id: photoMediaAssetId || undefined,
+        photo_layout: photoMediaAssetId ? photoLayout : "none",
+        photo_caption: photoCaption,
         mode: opts.mode,
         send_at: opts.sendAtIso,
         to_addrs: opts.mode === "live" ? recipients : undefined,
@@ -714,6 +786,103 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
                 value={bodyText}
                 onChange={(e) => setBodyText(e.target.value)}
               />
+            </div>
+
+            {/* Signer group & Photo card controls */}
+            <div className="card-section" style={{ marginBottom: "0.75rem" }}>
+              <div className="section-head" style={{ marginBottom: "0.5rem" }}>
+                <span className="muted" style={{ fontWeight: 600 }}>
+                  Co-Signers &amp; Photo Card Layout
+                </span>
+                <button
+                  type="button"
+                  id="composerManageSignersMediaBtn"
+                  className="btn btn-sm"
+                  onClick={onOpenSignersMedia}
+                >
+                  Manage Signers &amp; Media
+                </button>
+              </div>
+              <div className="form-grid" style={{ marginBottom: "0.65rem" }}>
+                <div className="field">
+                  <label htmlFor="draftSignerGroupSelect">Signer group</label>
+                  <select
+                    id="draftSignerGroupSelect"
+                    value={signerGroupId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setSignerGroupId(nextId);
+                      const chosen = signerGroups.find((g) => g.id === nextId);
+                      if (chosen) {
+                        if (chosen.closing_default) {
+                          setClosing(chosen.closing_default);
+                        }
+                        if (chosen.footer_style) {
+                          setFooterStyle(chosen.footer_style);
+                        }
+                      }
+                    }}
+                  >
+                    <option value="">Workspace default sender</option>
+                    {signerGroups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name} ({g.members.length} signer{g.members.length === 1 ? "" : "s"})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="draftPhotoAssetSelect">Card photo</label>
+                  <select
+                    id="draftPhotoAssetSelect"
+                    value={photoMediaAssetId}
+                    onChange={(e) => {
+                      const nextPhotoId = e.target.value;
+                      setPhotoMediaAssetId(nextPhotoId);
+                      if (!nextPhotoId) {
+                        setPhotoLayout("none");
+                      } else if (photoLayout === "none") {
+                        setPhotoLayout("top_banner");
+                      }
+                      const chosen = photoAssets.find((a) => a.id === nextPhotoId);
+                      if (chosen && chosen.caption && !photoCaption.trim()) {
+                        setPhotoCaption(chosen.caption);
+                      }
+                    }}
+                  >
+                    <option value="">No photo</option>
+                    {photoAssets.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.original_filename || a.id} ({a.width || "?"}x{a.height || "?"})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="draftPhotoLayoutSelect">Photo layout</label>
+                  <select
+                    id="draftPhotoLayoutSelect"
+                    value={photoLayout}
+                    disabled={!photoMediaAssetId}
+                    onChange={(e) => setPhotoLayout(e.target.value as PhotoLayout)}
+                  >
+                    <option value="none">None</option>
+                    <option value="top_banner">Top banner</option>
+                    <option value="framed_inset">Framed inset (above salutation)</option>
+                    <option value="bottom_keepsake">Bottom keepsake (with caption)</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="draftPhotoCaptionInput">Photo caption</label>
+                  <input
+                    id="draftPhotoCaptionInput"
+                    value={photoCaption}
+                    disabled={!photoMediaAssetId}
+                    onChange={(e) => setPhotoCaption(e.target.value)}
+                    placeholder="Autumn afternoon by the lake"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="form-grid">
