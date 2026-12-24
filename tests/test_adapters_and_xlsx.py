@@ -1730,6 +1730,170 @@ class TestWorkspaceXlsxRoundTrip(unittest.TestCase):
                 engine_clean.dispose()
                 engine.dispose()
 
+    def test_cross_workspace_xlsx_import_avoids_global_pk_collision_and_remaps_promoted_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, url = _upgrade_fresh_sqlite(root)
+            engine = db_session.create_db_engine(url)
+            try:
+                long_wid = "ws-" + ("x" * 122)  # 125 chars (fits String(128), exceeds with -ROW0002 suffix)
+                _seed_workspaces(engine, "ws-a", "ws-b", "ws-c", long_wid)
+
+                with db_session.open_workspace_session(engine, "ws-a") as s_a:
+                    s_a.add(
+                        Person(
+                            id="P-001",
+                            workspace_id="ws-a",
+                            name="Jordan Kim",
+                            salutation_name="Jordan",
+                            circle="Peers",
+                            extra_links_json=json.dumps({"ref": "https://example.org/ref"}),
+                            extra_comments_json=json.dumps({"contact": "Check travel"}),
+                        )
+                    )
+                    s_a.flush()
+                    s_a.add(
+                        PersonChannel(
+                            workspace_id="ws-a",
+                            person_id="P-001",
+                            channel_type="email",
+                            label="work",
+                            value="jordan@example.edu",
+                            is_primary=True,
+                            verified=True,
+                        )
+                    )
+                    s_a.add(
+                        OccasionDate(
+                            workspace_id="ws-a",
+                            person_id="P-001",
+                            occasion_type="birthday",
+                            label="Birthday",
+                            raw_date="1985-04-12",
+                            month=4,
+                            day=12,
+                            year=1985,
+                            recurrence="annual",
+                        )
+                    )
+                    s_a.add(
+                        DirectoryEntry(
+                            id="DIR-001",
+                            workspace_id="ws-a",
+                            name="Jordan Kim",
+                            organization="Harbor Lab",
+                            linkedin_url="https://www.linkedin.com/in/jordankim",
+                            promoted_person_id="P-001",
+                        )
+                    )
+                    s_a.commit()
+                    out_xlsx = root / "ws_a_export.xlsx"
+                    xlsx_io.export_workspace_workbook(s_a, out_xlsx)
+
+                # Import ws-a's workbook into ws-b in the SAME multi-tenant DB
+                with db_session.open_workspace_session(engine, "ws-b") as s_b:
+                    stats1 = xlsx_io.import_workspace_workbook(out_xlsx, s_b, overwrite_existing=False)
+                    self.assertEqual(stats1["people_imported"], 1)
+                    self.assertEqual(stats1["directory_imported"], 1)
+                    self.assertEqual(stats1["channels_imported"], 1)
+                    self.assertEqual(stats1["occasions_imported"], 1)
+
+                    p_b = s_b.scalars(select(Person)).one()
+                    d_b = s_b.scalars(select(DirectoryEntry)).one()
+                    self.assertNotEqual(p_b.id, "P-001")
+                    self.assertNotEqual(d_b.id, "DIR-001")
+                    self.assertEqual(d_b.promoted_person_id, p_b.id)
+                    self.assertEqual(p_b.name, "Jordan Kim")
+                    self.assertEqual(len(s_b.scalars(select(PersonChannel)).all()), 1)
+                    self.assertEqual(len(s_b.scalars(select(OccasionDate)).all()), 1)
+
+                    # Re-import with overwrite_existing=False is idempotent
+                    stats2 = xlsx_io.import_workspace_workbook(out_xlsx, s_b, overwrite_existing=False)
+                    self.assertEqual(stats2["people_imported"], 0)
+                    self.assertEqual(stats2["people_skipped"], 1)
+                    self.assertEqual(stats2["directory_imported"], 0)
+                    self.assertEqual(stats2["directory_skipped"], 1)
+
+                    # Re-import with overwrite_existing=True updates in place without duplicating
+                    stats3 = xlsx_io.import_workspace_workbook(out_xlsx, s_b, overwrite_existing=True)
+                    self.assertEqual(stats3["people_updated"], 1)
+                    self.assertEqual(stats3["directory_updated"], 1)
+                    self.assertEqual(len(s_b.scalars(select(Person)).all()), 1)
+                    self.assertEqual(len(s_b.scalars(select(DirectoryEntry)).all()), 1)
+                    self.assertEqual(len(s_b.scalars(select(PersonChannel)).all()), 1)
+                    self.assertEqual(len(s_b.scalars(select(OccasionDate)).all()), 1)
+                    d_b_after = s_b.scalars(select(DirectoryEntry)).one()
+                    self.assertEqual(d_b_after.promoted_person_id, p_b.id)
+
+                    # Directory-only workbook referencing raw P-001 remaps to ws-b's scoped person ID
+                    dir_only_xlsx = root / "dir_only.xlsx"
+                    wb_dir = openpyxl.Workbook()
+                    ws_d = wb_dir.active
+                    ws_d.title = "Directory"
+                    ws_d.append(["ID", "Contact", "Promoted Person ID"])
+                    ws_d.append(["DIR-002", "Jordan Kim (Dir Only)", "P-001"])
+                    wb_dir.save(str(dir_only_xlsx))
+                    wb_dir.close()
+                    stats_dir = xlsx_io.import_workspace_workbook(dir_only_xlsx, s_b)
+                    self.assertEqual(stats_dir["directory_imported"], 1)
+                    d2_b = s_b.scalars(
+                        select(DirectoryEntry).where(DirectoryEntry.name == "Jordan Kim (Dir Only)")
+                    ).one()
+                    self.assertEqual(d2_b.promoted_person_id, p_b.id)
+
+                # Confirm ws-a rows are completely untouched
+                with db_session.open_workspace_session(engine, "ws-a") as s_a:
+                    p_a = s_a.scalars(select(Person)).one()
+                    d_a = s_a.scalars(select(DirectoryEntry)).one()
+                    self.assertEqual(p_a.id, "P-001")
+                    self.assertEqual(d_a.id, "DIR-001")
+                    self.assertEqual(d_a.promoted_person_id, "P-001")
+
+                # scope_new_ids=True (hosted mode) always scopes even globally unused raw IDs
+                uniq_xlsx = root / "unique_ids.xlsx"
+                wb_u = openpyxl.Workbook()
+                ws_up = wb_u.active
+                ws_up.title = "People"
+                ws_up.append(["ID", "Contact"])
+                ws_up.append(["UNIQUE-P-99", "Riley Patel"])
+                ws_ud = wb_u.create_sheet("Directory")
+                ws_ud.append(["ID", "Contact", "Promoted Person ID"])
+                ws_ud.append(["UNIQUE-DIR-99", "Riley Patel", "UNIQUE-P-99"])
+                wb_u.save(str(uniq_xlsx))
+                wb_u.close()
+                with db_session.open_workspace_session(engine, "ws-c") as s_c:
+                    stats_c = xlsx_io.import_workspace_workbook(uniq_xlsx, s_c, scope_new_ids=True)
+                    self.assertEqual(stats_c["people_imported"], 1)
+                    self.assertEqual(stats_c["directory_imported"], 1)
+                    p_c = s_c.scalars(select(Person)).one()
+                    d_c = s_c.scalars(select(DirectoryEntry)).one()
+                    self.assertNotEqual(p_c.id, "UNIQUE-P-99")
+                    self.assertNotEqual(d_c.id, "UNIQUE-DIR-99")
+                    self.assertEqual(d_c.promoted_person_id, p_c.id)
+
+                # Long workspace ID without ID column produces valid <=128 char primary keys
+                no_id_xlsx = root / "no_id.xlsx"
+                wb_n = openpyxl.Workbook()
+                ws_np = wb_n.active
+                ws_np.title = "People"
+                ws_np.append(["Contact"])
+                ws_np.append(["Casey Nguyen"])
+                ws_nd = wb_n.create_sheet("Directory")
+                ws_nd.append(["Contact"])
+                ws_nd.append(["Casey Nguyen"])
+                wb_n.save(str(no_id_xlsx))
+                wb_n.close()
+                with db_session.open_workspace_session(engine, long_wid) as s_l:
+                    stats_l = xlsx_io.import_workspace_workbook(no_id_xlsx, s_l)
+                    self.assertEqual(stats_l["people_imported"], 1)
+                    self.assertEqual(stats_l["directory_imported"], 1)
+                    p_l = s_l.scalars(select(Person)).one()
+                    d_l = s_l.scalars(select(DirectoryEntry)).one()
+                    self.assertLessEqual(len(p_l.id), 128)
+                    self.assertLessEqual(len(d_l.id), 128)
+            finally:
+                engine.dispose()
+
 
 class TestSoloBackupPruningAndSecurity(unittest.TestCase):
     def _init_git_repo(self, data_dir: Path) -> None:

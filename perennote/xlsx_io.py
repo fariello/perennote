@@ -9,6 +9,7 @@ replaces the prototype runtime.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import date, datetime, timezone
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any, overload
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 
 from . import db as db_mod
 from .db_session import WorkspaceScopedSession
@@ -285,12 +287,54 @@ def _set_cell_comment(cell: Any, text: str, comment_cls: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _scoped_import_id(workspace_id: str, kind: str, raw_id: str) -> str:
+    """Return a deterministic workspace-scoped primary key <= 128 chars."""
+    digest = hashlib.sha256(
+        f"{workspace_id}\0{kind}\0{raw_id}".encode("utf-8")
+    ).hexdigest()[:24]
+    return f"imp-{kind}-{digest}"
+
+
+def _default_row_id(workspace_id: str, kind: str, suffix: str) -> str:
+    candidate = f"{workspace_id}-{suffix}"
+    if len(candidate) <= 128:
+        return candidate
+    return _scoped_import_id(workspace_id, kind, suffix)
+
+
+def _insert_with_id_candidates(
+    session: WorkspaceScopedSession,
+    candidate_ids: list[str],
+    build_row: Any,
+) -> Any:
+    """Insert a row using the first candidate primary key that does not collide globally.
+
+    Uses a savepoint (``begin_nested()``) so a global primary-key collision with another
+    workspace never aborts the enclosing transaction and never performs a cross-tenant read.
+    """
+    last_exc: IntegrityError | None = None
+    for candidate_id in candidate_ids:
+        row = build_row(candidate_id)
+        try:
+            with session.begin_nested():
+                session.add(row)
+                session.flush()
+            return row
+        except IntegrityError as exc:
+            last_exc = exc
+            if row in session:
+                session.expunge(row)
+    assert last_exc is not None
+    raise last_exc
+
+
 def import_workspace_workbook(
     xlsx_path: Path | str,
     session: WorkspaceScopedSession,
     *,
     overwrite_existing: bool = False,
     commit: bool = True,
+    scope_new_ids: bool = False,
 ) -> dict[str, int]:
     """Import ``People`` (or legacy ``Contacts``) and ``Directory`` sheets into a v1.0.0 workspace."""
     openpyxl = _require_openpyxl()
@@ -311,6 +355,7 @@ def import_workspace_workbook(
     }
 
     try:
+        person_id_map: dict[str, str] = {}
         people_sheet_name: str | None = None
         if "People" in wb.sheetnames:
             people_sheet_name = "People"
@@ -381,11 +426,35 @@ def import_workspace_workbook(
                     lnk = get_lnk(col_idx)
                     return "" if (lnk and raw == lnk) else raw
 
-                pid = get_val(c_id) or f"{session.workspace_id}-ROW{r:04d}"
-                existing = session.scalars(select(Person).where(Person.id == pid)).first()
-                if existing is not None and not overwrite_existing:
-                    stats["people_skipped"] += 1
-                    continue
+                raw_pid = get_val(c_id)
+                if raw_pid:
+                    scoped_pid = _scoped_import_id(session.workspace_id, "person", raw_pid)
+                    existing = session.scalars(select(Person).where(Person.id == raw_pid)).first()
+                    if existing is None:
+                        existing = session.scalars(
+                            select(Person).where(Person.id == scoped_pid)
+                        ).first()
+                    candidate_pids = [scoped_pid] if scope_new_ids else [raw_pid, scoped_pid]
+                else:
+                    default_pid = _default_row_id(session.workspace_id, "person", f"ROW{r:04d}")
+                    scoped_pid = _scoped_import_id(session.workspace_id, "person", f"ROW{r:04d}")
+                    existing = session.scalars(
+                        select(Person).where(Person.id == default_pid)
+                    ).first()
+                    if existing is None and default_pid != scoped_pid:
+                        existing = session.scalars(
+                            select(Person).where(Person.id == scoped_pid)
+                        ).first()
+                    candidate_pids = (
+                        [default_pid] if default_pid == scoped_pid else [default_pid, scoped_pid]
+                    )
+
+                if existing is not None:
+                    if raw_pid:
+                        person_id_map[raw_pid] = existing.id
+                    if not overwrite_existing:
+                        stats["people_skipped"] += 1
+                        continue
 
                 addr_src_url = get_lnk(c_addr_src)
                 priv_url = get_lnk(c_private)
@@ -462,37 +531,46 @@ def import_workspace_workbook(
                     session.execute(delete(OccasionDate).where(OccasionDate.person_id == person.id))
                     stats["people_updated"] += 1
                 else:
-                    person = Person(
-                        id=pid,
-                        workspace_id=session.workspace_id,
-                        name=name,
-                        salutation_name=salutation,
-                        circle=get_text(c_circle),
-                        history=get_text(c_history),
-                        private_notes=priv_text,
-                        private_notes_url=priv_url,
-                        followup_plan=get_text(c_followup),
-                        geography=get_text(c_geo),
-                        affiliation=get_text(c_affil),
-                        position=get_text(c_pos),
-                        address_source=addr_src_text,
-                        address_source_url=addr_src_url,
-                        evidence=evid_text,
-                        evidence_url=evid_url,
-                        connected_date=get_text(c_conn),
-                        latest_sample=get_text(c_latest),
-                        keep_in_touch_days=keep_in_touch_days,
-                        last_contacted_at=last_contacted,
-                        extra_links_json=json.dumps(extra_links, sort_keys=True, ensure_ascii=False),
-                        extra_comments_json=json.dumps(
-                            extra_comments, sort_keys=True, ensure_ascii=False
-                        ),
-                        sort_order=sort_order,
-                        is_placeholder=is_placeholder,
-                        created_at=now,
-                        updated_at=now,
+                    person_extra_links_json = json.dumps(
+                        extra_links, sort_keys=True, ensure_ascii=False
                     )
-                    session.add(person)
+                    person_extra_comments_json = json.dumps(
+                        extra_comments, sort_keys=True, ensure_ascii=False
+                    )
+                    person_fields: dict[str, Any] = {
+                        "workspace_id": session.workspace_id,
+                        "name": name,
+                        "salutation_name": salutation,
+                        "circle": get_text(c_circle),
+                        "history": get_text(c_history),
+                        "private_notes": priv_text,
+                        "private_notes_url": priv_url,
+                        "followup_plan": get_text(c_followup),
+                        "geography": get_text(c_geo),
+                        "affiliation": get_text(c_affil),
+                        "position": get_text(c_pos),
+                        "address_source": addr_src_text,
+                        "address_source_url": addr_src_url,
+                        "evidence": evid_text,
+                        "evidence_url": evid_url,
+                        "connected_date": get_text(c_conn),
+                        "latest_sample": get_text(c_latest),
+                        "keep_in_touch_days": keep_in_touch_days,
+                        "last_contacted_at": last_contacted,
+                        "extra_links_json": person_extra_links_json,
+                        "extra_comments_json": person_extra_comments_json,
+                        "sort_order": sort_order,
+                        "is_placeholder": is_placeholder,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    person = _insert_with_id_candidates(
+                        session,
+                        candidate_pids,
+                        lambda cid: Person(id=cid, **person_fields),
+                    )
+                    if raw_pid:
+                        person_id_map[raw_pid] = person.id
                     stats["people_imported"] += 1
 
                 session.flush()
@@ -687,10 +765,30 @@ def import_workspace_workbook(
                     lnk = _cell_link(ws_dir.cell(r, col_idx)) if col_idx else ""
                     return "" if (lnk and raw == lnk) else raw
 
-                did = dval(c_id) or f"{session.workspace_id}-DIR{r:05d}"
-                existing_dir = session.scalars(
-                    select(DirectoryEntry).where(DirectoryEntry.id == did)
-                ).first()
+                raw_did = dval(c_id)
+                if raw_did:
+                    scoped_did = _scoped_import_id(session.workspace_id, "dir", raw_did)
+                    existing_dir = session.scalars(
+                        select(DirectoryEntry).where(DirectoryEntry.id == raw_did)
+                    ).first()
+                    if existing_dir is None:
+                        existing_dir = session.scalars(
+                            select(DirectoryEntry).where(DirectoryEntry.id == scoped_did)
+                        ).first()
+                    candidate_dids = [scoped_did] if scope_new_ids else [raw_did, scoped_did]
+                else:
+                    default_did = _default_row_id(session.workspace_id, "dir", f"DIR{r:05d}")
+                    scoped_did = _scoped_import_id(session.workspace_id, "dir", f"DIR{r:05d}")
+                    existing_dir = session.scalars(
+                        select(DirectoryEntry).where(DirectoryEntry.id == default_did)
+                    ).first()
+                    if existing_dir is None and default_did != scoped_did:
+                        existing_dir = session.scalars(
+                            select(DirectoryEntry).where(DirectoryEntry.id == scoped_did)
+                        ).first()
+                    candidate_dids = (
+                        [default_did] if default_did == scoped_did else [default_did, scoped_did]
+                    )
                 if existing_dir is not None and not overwrite_existing:
                     stats["directory_skipped"] += 1
                     continue
@@ -716,7 +814,17 @@ def import_workspace_workbook(
                         extra_comments[inv_dir_header.get(c_idx, f"col_{c_idx}")] = cmt
 
                 raw_promoted = dval(c_promoted)
-                promoted_pid = raw_promoted if raw_promoted in existing_person_ids else None
+                mapped_promoted = person_id_map.get(raw_promoted) if raw_promoted else None
+                if mapped_promoted is None and raw_promoted:
+                    if raw_promoted in existing_person_ids:
+                        mapped_promoted = raw_promoted
+                    else:
+                        candidate_scoped_pid = _scoped_import_id(
+                            session.workspace_id, "person", raw_promoted
+                        )
+                        if candidate_scoped_pid in existing_person_ids:
+                            mapped_promoted = candidate_scoped_pid
+                promoted_pid = mapped_promoted if mapped_promoted in existing_person_ids else None
 
                 if existing_dir is not None:
                     existing_dir.name = name
@@ -738,29 +846,31 @@ def import_workspace_workbook(
                     existing_dir.updated_at = now
                     stats["directory_updated"] += 1
                 else:
-                    session.add(
-                        DirectoryEntry(
-                            id=did,
-                            workspace_id=session.workspace_id,
-                            name=name,
-                            status_at_import=dtext(c_status),
-                            organization=dtext(c_org),
-                            role_at_export=dtext(c_role),
-                            connected_date=dtext(c_conn),
-                            messages_out_in=dtext(c_msgs),
-                            endorsements=dtext(c_end),
-                            linkedin_url=linkedin_url,
-                            export_email=dtext(c_email),
-                            promoted_person_id=promoted_pid,
-                            extra_links_json=json.dumps(
-                                extra_links, sort_keys=True, ensure_ascii=False
-                            ),
-                            extra_comments_json=json.dumps(
-                                extra_comments, sort_keys=True, ensure_ascii=False
-                            ),
-                            created_at=now,
-                            updated_at=now,
-                        )
+                    dir_fields: dict[str, Any] = {
+                        "workspace_id": session.workspace_id,
+                        "name": name,
+                        "status_at_import": dtext(c_status),
+                        "organization": dtext(c_org),
+                        "role_at_export": dtext(c_role),
+                        "connected_date": dtext(c_conn),
+                        "messages_out_in": dtext(c_msgs),
+                        "endorsements": dtext(c_end),
+                        "linkedin_url": linkedin_url,
+                        "export_email": dtext(c_email),
+                        "promoted_person_id": promoted_pid,
+                        "extra_links_json": json.dumps(
+                            extra_links, sort_keys=True, ensure_ascii=False
+                        ),
+                        "extra_comments_json": json.dumps(
+                            extra_comments, sort_keys=True, ensure_ascii=False
+                        ),
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    _insert_with_id_candidates(
+                        session,
+                        candidate_dids,
+                        lambda cid: DirectoryEntry(id=cid, **dir_fields),
                     )
                     stats["directory_imported"] += 1
 

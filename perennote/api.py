@@ -4336,6 +4336,7 @@ def create_app(
                             session,
                             overwrite_existing=overwrite,
                             commit=True,
+                            scope_new_ids=is_hosted_mode,
                         )
                     except Exception as exc:
                         session.rollback()
