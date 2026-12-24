@@ -1,0 +1,1 @@
+Perennote Alembic database migrations supporting SQLite (WAL mode, batch mode) and PostgreSQL.

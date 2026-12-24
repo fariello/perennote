@@ -14,6 +14,7 @@ from . import backup as backup_mod
 from . import config as cfg_mod
 from . import db as db_mod
 from . import mailer
+from . import migrate_proto
 from . import wsgi as wsgi_mod
 from . import xlsx_io
 
@@ -74,7 +75,70 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8855)
 
+    p_mig = sub.add_parser(
+        "migrate-proto",
+        help="Atomically migrate a prototype SQLite database and profile.json into a v1.0.0 database.",
+    )
+    p_mig.add_argument(
+        "--source-db",
+        type=Path,
+        default=None,
+        help="Path to the prototype SQLite database (defaults to <data-dir>/db/perennote.db).",
+    )
+    p_mig.add_argument(
+        "--source-profile",
+        type=Path,
+        default=None,
+        help="Path to prototype profile.json (falls back to sibling profile.json or DEFAULT_PROFILE).",
+    )
+    target_group = p_mig.add_mutually_exclusive_group(required=True)
+    target_group.add_argument(
+        "--target-db",
+        type=Path,
+        default=None,
+        help="Path to target v1.0.0 SQLite database file.",
+    )
+    target_group.add_argument(
+        "--target-url",
+        default=None,
+        help="Target SQLAlchemy database URL (SQLite or PostgreSQL).",
+    )
+    p_mig.add_argument(
+        "--workspace-name",
+        default=None,
+        help="Name for the migrated workspace (defaults to profile from_name or 'Personal').",
+    )
+    p_mig.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Atomically clear existing target database rows before migrating.",
+    )
+
     args = parser.parse_args(argv)
+
+    if args.cmd == "migrate-proto":
+        if args.source_db is not None:
+            source_db = args.source_db
+            source_profile = args.source_profile
+        else:
+            paths = cfg_mod.PerennotePaths.from_data_dir(args.data_dir)
+            source_db = paths.db_path
+            source_profile = args.source_profile if args.source_profile is not None else paths.profile_path
+        try:
+            stats = migrate_proto.migrate_prototype(
+                source_db,
+                source_profile=source_profile,
+                target_db=args.target_db,
+                target_url=args.target_url,
+                workspace_name=args.workspace_name,
+                overwrite=args.overwrite,
+            )
+        except (migrate_proto.MigrationError, FileNotFoundError, ValueError) as exc:
+            sys.stderr.write(f"Migration failed: {exc}\n")
+            return 2
+        print(json.dumps(stats, indent=2))
+        return 0
+
     paths = cfg_mod.PerennotePaths.from_data_dir(args.data_dir)
     paths.ensure_dirs()
 
