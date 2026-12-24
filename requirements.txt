@@ -2,7 +2,7 @@
 alembic==1.20.1
 annotated-doc==0.0.5
 annotated-types==0.7.0
-anyio==4.14.1
+anyio==4.14.2
 certifi==2026.6.17
 cffi==2.1.0
 click==8.4.2
