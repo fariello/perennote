@@ -2517,8 +2517,10 @@ def create_app(
     @app.delete("/api/media/{media_id}")
     def api_delete_media_asset(
         media_id: str,
+        ctx: AuthContext = Depends(get_auth_context),
         session: WorkspaceScopedSession = Depends(get_workspace_session),
     ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to delete media assets.")
         asset = session.scalars(select(MediaAsset).where(MediaAsset.id == media_id)).first()
         if asset is None:
             raise HTTPException(status_code=404, detail="Media asset not found.")
@@ -6234,6 +6236,7 @@ def create_app(
         ctx: AuthContext = Depends(get_auth_context),
     ) -> dict[str, Any]:
         require_instance_admin(ctx)
+        rows: list[WorkspaceRateLimit] = []
         if workspace_id:
             with open_workspace_session(resolved_engine, workspace_id) as ws_session:
                 rows = list(
@@ -6242,15 +6245,22 @@ def create_app(
                     ).all()
                 )
         else:
-            with open_system_session(resolved_engine, reason="admin list workspace quotas") as sys_session:
-                rows = list(
+            # Query workspace IDs from the root workspaces table, then read each
+            # workspace's quotas inside WorkspaceScopedSession so PostgreSQL
+            # FORCE ROW LEVEL SECURITY under NOBYPASSRLS returns every workspace's rows.
+            with open_system_session(resolved_engine, reason="admin list workspace ids for quotas") as sys_session:
+                ws_ids = list(
                     sys_session.scalars(
-                        select(WorkspaceRateLimit).order_by(
-                            WorkspaceRateLimit.workspace_id.asc(),
-                            WorkspaceRateLimit.category.asc(),
-                        )
+                        select(Workspace.id).order_by(Workspace.id.asc())
                     ).all()
                 )
+            for ws_id in ws_ids:
+                with open_workspace_session(resolved_engine, ws_id) as ws_session:
+                    rows.extend(
+                        ws_session.scalars(
+                            select(WorkspaceRateLimit).order_by(WorkspaceRateLimit.category.asc())
+                        ).all()
+                    )
         return {
             "quotas": [
                 {

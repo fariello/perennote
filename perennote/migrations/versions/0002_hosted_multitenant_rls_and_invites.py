@@ -188,6 +188,11 @@ def upgrade() -> None:
                 """
             )
         )
+        op.execute(
+            sa.text(
+                "REVOKE ALL ON FUNCTION perennote_lookup_membership(TEXT, TEXT) FROM PUBLIC"
+            )
+        )
 
 
 def downgrade() -> None:

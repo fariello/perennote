@@ -182,7 +182,7 @@ npm --prefix frontend run build
 
 Separate three PostgreSQL roles so the FastAPI web tier runs as a non-owner, non-superuser, `NOBYPASSRLS` role while migrations and cross-workspace job claiming stay isolated:
 
-1. `perennote_migrator` (`NOSUPERUSER`, `NOBYPASSRLS`, owns the database and schema): runs `alembic upgrade head`.
+1. `perennote_migrator` (`NOSUPERUSER`, `BYPASSRLS`, owns the database, schema, and narrow `SECURITY DEFINER` pre-login membership lookup function): runs `alembic upgrade head`.
 2. `perennote_worker` (`NOSUPERUSER`, `BYPASSRLS`): runs `perennote-worker` to claim rows across workspaces via `FOR UPDATE SKIP LOCKED`, then opens a `WorkspaceScopedSession` binding `app.workspace_id` for every job.
 3. `perennote_web` (`NOSUPERUSER`, `NOBYPASSRLS`, non-owner of tables): runs the FastAPI web server. Every workspace request executes `SELECT set_config('app.workspace_id', :wid, true)` inside the transaction, and PostgreSQL `FORCE ROW LEVEL SECURITY` fails closed on all 22 tenant-scoped domain tables (plus hosted rate-limit tables) if `app.workspace_id` is unset or mismatched.
 

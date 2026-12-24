@@ -1,8 +1,10 @@
 """PostgreSQL role-separation and Row-Level Security (RLS) verification helpers.
 
 Separates three PostgreSQL roles for hosted multi-tenant deployments:
-1. ``migration_role``: owns the database schema and runs ``alembic upgrade head``
-   (not a superuser).
+1. ``migration_role``: owns the database schema, runs ``alembic upgrade head``,
+   and owns the narrow ``SECURITY DEFINER`` pre-login membership lookup function
+   (``NOSUPERUSER``, ``BYPASSRLS`` so ``FORCE ROW LEVEL SECURITY`` does not block
+   pre-login lookups or migrations).
 2. ``worker_role``: runs standalone ``perennote-worker`` processes with
    ``BYPASSRLS`` (not a superuser) so it can claim jobs across workspaces via
    ``FOR UPDATE SKIP LOCKED`` before switching into ``WorkspaceScopedSession``.
@@ -60,7 +62,7 @@ def render_postgres_role_setup_sql(
     lines = [
         "-- Perennote hosted multi-tenant PostgreSQL role setup.",
         "-- Replace the placeholder passwords before executing.",
-        f'CREATE ROLE "{mig}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD \'CHANGE_ME_MIGRATOR\';',
+        f'CREATE ROLE "{mig}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS PASSWORD \'CHANGE_ME_MIGRATOR\';',
         f'CREATE ROLE "{wrk}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS PASSWORD \'CHANGE_ME_WORKER\';',
         f'CREATE ROLE "{web}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD \'CHANGE_ME_WEB\';',
         "",

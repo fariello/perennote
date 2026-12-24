@@ -344,12 +344,25 @@ class TestMigrationsAndPostgresRLS(unittest.TestCase):
             self.assertIn(f'CREATE POLICY "tenant_isolation_{tbl}" ON "{tbl}"', ddl)
         self.assertIn("NULLIF(current_setting('app.workspace_id', true), '')", ddl)
         self.assertIn("CREATE OR REPLACE FUNCTION perennote_lookup_membership", ddl)
+        self.assertIn(
+            "REVOKE ALL ON FUNCTION perennote_lookup_membership(TEXT, TEXT) FROM PUBLIC",
+            ddl,
+        )
 
     def test_role_setup_sql_helper_separates_roles_and_validates_identifiers(self) -> None:
         sql_script = pg_roles.render_postgres_role_setup_sql("perennote_prod")
-        self.assertIn('CREATE ROLE "perennote_migrator" LOGIN NOSUPERUSER', sql_script)
-        self.assertIn('CREATE ROLE "perennote_worker" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS', sql_script)
-        self.assertIn('CREATE ROLE "perennote_web" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', sql_script)
+        self.assertIn(
+            'CREATE ROLE "perennote_migrator" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS',
+            sql_script,
+        )
+        self.assertIn(
+            'CREATE ROLE "perennote_worker" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS',
+            sql_script,
+        )
+        self.assertIn(
+            'CREATE ROLE "perennote_web" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS',
+            sql_script,
+        )
         self.assertIn('ALTER DATABASE "perennote_prod" OWNER TO "perennote_migrator"', sql_script)
         self.assertIn('REVOKE CREATE ON SCHEMA "public" FROM "perennote_web"', sql_script)
 
@@ -636,10 +649,19 @@ class TestLivePostgresForcedRLSAndSkipLocked(unittest.TestCase):
                 self.assertFalse(status["is_superuser"])
                 self.assertFalse(status["bypassrls"])
 
-                # 1. Unset app.workspace_id fails closed across all 22 tenant-scoped tables.
+                # 1. Unset app.workspace_id fails closed across all 22 tenant-scoped tables,
+                # while the narrow SECURITY DEFINER pre-login helper still resolves returning users.
                 for tbl in TENANT_SCOPED_TABLES:
                     cnt = conn.execute(text(f'SELECT COUNT(*) FROM "{tbl}"')).scalar()
                     self.assertEqual(cnt, 0, f"Unset app.workspace_id leaked rows in {tbl}")
+                looked_up = conn.execute(
+                    text(
+                        "SELECT workspace_id, user_id FROM perennote_lookup_membership(:uid, :email)"
+                    ),
+                    {"uid": "user-a", "email": "a@example.org"},
+                ).first()
+                self.assertIsNotNone(looked_up)
+                self.assertEqual(looked_up[0], "ws-a")
 
                 # 2. Wrong app.workspace_id returns zero rows across all 22 tables.
                 conn.execute(
@@ -1364,6 +1386,16 @@ class TestHostedOIDCRolesInvitesAndRateCaps(unittest.TestCase):
                     is_instance_admin=True,
                 )
 
+                _seed_workspace_and_user(
+                    engine,
+                    workspace_id="ws-env-admin",
+                    slug="env-admin",
+                    user_id="env-admin-u",
+                    email="envadmin@example.org",
+                    role="owner",
+                    is_instance_admin=False,
+                )
+
                 fake_s3 = ms_mod.S3MediaStoreAdapter(bucket="rate-test", client=_InMemoryS3Client())
                 noop_mail = _NoopMailTransport(fake_s3)
                 app, adapter, _ = self._build_hosted_app(
@@ -1371,6 +1403,7 @@ class TestHostedOIDCRolesInvitesAndRateCaps(unittest.TestCase):
                     tmp_dir=tmp_dir,
                     oidc_fixture=oidc,
                     token_responder=lambda req: httpx.Response(200, json={}),
+                    admin_emails=frozenset({"envadmin@example.org"}),
                     mail_transport=noop_mail,
                 )
 
@@ -1388,6 +1421,7 @@ class TestHostedOIDCRolesInvitesAndRateCaps(unittest.TestCase):
                 owner_cookie = _cookie_for("ws-team", "owner-u", "owner@example.org")
                 member_cookie = _cookie_for("ws-team", "member-u", "member@example.org")
                 admin_cookie = _cookie_for("ws-admin", "admin-u", "admin@example.org")
+                env_admin_cookie = _cookie_for("ws-env-admin", "env-admin-u", "envadmin@example.org")
 
                 async def _run() -> None:
                     transport = httpx.ASGITransport(app=app)
@@ -1418,6 +1452,25 @@ class TestHostedOIDCRolesInvitesAndRateCaps(unittest.TestCase):
                             headers=CSRF_HEADERS,
                         )
                         self.assertEqual(q2.status_code, 200)
+                        q_list = await admin_client.get("/api/admin/quotas")
+                        self.assertEqual(q_list.status_code, 200)
+                        ws_team_cats = {
+                            q["category"]
+                            for q in q_list.json()["quotas"]
+                            if q["workspace_id"] == "ws-team"
+                        }
+                        self.assertEqual(ws_team_cats, {"llm_generation", "outbound_mail"})
+
+                    # Existing user listed in PERENNOTE_ADMIN_EMAILS is recognized as instance admin on session auth.
+                    async with httpx.AsyncClient(
+                        transport=transport,
+                        base_url="https://app.example.test",
+                        cookies={auth_mod.SESSION_COOKIE_NAME: env_admin_cookie},
+                    ) as env_admin_client:
+                        me_env = await env_admin_client.get("/api/auth/me")
+                        self.assertEqual(me_env.status_code, 200)
+                        self.assertTrue(me_env.json()["is_instance_admin"])
+                        self.assertEqual((await env_admin_client.get("/api/admin/invites")).status_code, 200)
 
                     # Owner can configure workspace, create HTTP LLM backend, manage members, but NOT /api/admin/*.
                     async with httpx.AsyncClient(
@@ -1433,7 +1486,7 @@ class TestHostedOIDCRolesInvitesAndRateCaps(unittest.TestCase):
                         self.assertEqual((await owner_client.get("/api/admin/invites")).status_code, 403)
                         self.assertEqual((await owner_client.get("/api/admin/quotas")).status_code, 403)
 
-                        # Seed an HTTPS public LLM backend directly in DB to avoid live DNS during backend create.
+                        # Seed an HTTPS public LLM backend and a media asset directly in DB.
                         with open_workspace_session(engine, "ws-team") as s:
                             s.add(
                                 LLMBackend(
@@ -1445,6 +1498,16 @@ class TestHostedOIDCRolesInvitesAndRateCaps(unittest.TestCase):
                                     base_url="https://93.184.216.34/v1",
                                     is_default=True,
                                     enabled=True,
+                                )
+                            )
+                            s.add(
+                                MediaAsset(
+                                    id="media-owner-del-1",
+                                    workspace_id="ws-team",
+                                    asset_kind="photo",
+                                    blob_key="photos/team-card.png",
+                                    content_type="image/png",
+                                    byte_size=len(TINY_PNG),
                                 )
                             )
                             s.commit()
@@ -1486,6 +1549,10 @@ class TestHostedOIDCRolesInvitesAndRateCaps(unittest.TestCase):
                         )
                         self.assertEqual(
                             (await member_client.delete(f"/api/people/{person_id}", headers=CSRF_HEADERS)).status_code,
+                            403,
+                        )
+                        self.assertEqual(
+                            (await member_client.delete("/api/media/media-owner-del-1", headers=CSRF_HEADERS)).status_code,
                             403,
                         )
                         self.assertEqual((await member_client.get("/api/admin/invites")).status_code, 403)

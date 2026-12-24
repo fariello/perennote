@@ -1596,12 +1596,15 @@ class OIDCAuthAdapter(AuthAdapter):
                 raise AuthError(401, "Workspace membership was not found for session user.")
             if membership.status != "active":
                 raise AuthError(403, "Workspace membership is not active.")
+            effective_email = (membership.email or str(payload.get("email") or "")).strip().lower()
             return AuthContext(
                 workspace_id=membership.workspace_id,
                 user_id=membership.user_id,
                 email=membership.email or str(payload.get("email") or ""),
                 role=membership.role,
-                is_instance_admin=bool(membership.is_instance_admin),
+                is_instance_admin=bool(
+                    membership.is_instance_admin or (effective_email in self.config.admin_emails)
+                ),
                 auth_method="oidc",
             )
 
