@@ -38,6 +38,7 @@ from .db_session import (
     open_workspace_session,
 )
 from .mail_transport import (
+    STALE_REVIEW_GUIDANCE,
     STALE_SENDING_TIMEOUT,
     MailTransportAdapter,
     redact_smtp_secrets,
@@ -487,6 +488,7 @@ def record_sent_email_interaction(
             person.last_contacted_at is None or occurred_at > _as_utc(person.last_contacted_at)
         ):
             person.last_contacted_at = occurred_at
+            person.updated_at = utc_now()
 
     session.flush()
     return interaction
@@ -604,6 +606,25 @@ class AsyncJobRunner:
                         commit=True,
                     )
                     counts["scheduled_stale_review_required"] += len(recovered)
+        else:
+            for wid in sending_wids:
+                with open_workspace_session(self.engine, wid) as ws_session:
+                    rows = list(
+                        ws_session.scalars(
+                            select(ScheduledJob).where(ScheduledJob.status == "sending")
+                        ).all()
+                    )
+                    changed = False
+                    for job in rows:
+                        started = _as_utc(job.sending_started_at or job.send_at)
+                        if ref_utc - started >= self.stale_sending_timeout:
+                            job.status = "stale_review_required"
+                            job.error = STALE_REVIEW_GUIDANCE
+                            job.updated_at = ref_utc
+                            counts["scheduled_stale_review_required"] += 1
+                            changed = True
+                    if changed:
+                        ws_session.commit()
 
         for wid in running_bg_wids:
             with open_workspace_session(self.engine, wid) as ws_session:

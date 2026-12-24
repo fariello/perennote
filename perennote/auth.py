@@ -120,9 +120,14 @@ def _is_uds_client(request: Request, uds_path: Path) -> bool:
 
 
 def _normalize_host_header(raw_host: str) -> tuple[str, int | None]:
-    """Parse a Host header into ``(lowercase_hostname, optional_port)``."""
-    cleaned = raw_host.strip().split(",", 1)[0].strip()
-    if not cleaned:
+    """Parse a Host or X-Forwarded-Host header into ``(lowercase_hostname, optional_port)``.
+
+    Reverse proxies (such as Apache ``mod_proxy``) append the authoritative host to the right
+    of any client-supplied ``X-Forwarded-Host`` list, so the rightmost comma-separated entry
+    is used and userinfo/path delimiters are rejected.
+    """
+    cleaned = raw_host.strip().split(",")[-1].strip()
+    if not cleaned or any(ch in cleaned for ch in ("@", "/", "?", "#", " ", "\t", "\r", "\n")):
         return "", None
     parsed = urlparse(f"http://{cleaned}")
     hostname = (parsed.hostname or "").lower()

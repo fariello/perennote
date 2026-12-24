@@ -495,6 +495,62 @@ class TestAuthAdapterAndCSRF(unittest.IsolatedAsyncioTestCase):
                 200,
             )
 
+        # ReverseProxyAuthAdapter: appended X-Forwarded-Host uses rightmost trusted host and rejects userinfo
+        proxy_secret = "csrf-proxy-secret"
+        proxy_app = api_mod.create_app(
+            engine=self.engine,
+            data_dir=self.base / "data-csrf-proxy",
+            auth_adapter=auth_mod.ReverseProxyAuthAdapter(
+                self.engine, mode="solo", proxy_secret=proxy_secret
+            ),
+            start_embedded_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_app, client=("127.0.0.1", 12345)),
+            base_url="http://localhost",
+        ) as pclient:
+            # Spoofed leftmost X-Forwarded-Host must NOT allow evil.example Origin
+            r_spoof_xfh = await pclient.post(
+                "/api/people",
+                json={"name": "Spoofed XFH"},
+                headers={
+                    "X-Perennote-Proxy-Secret": proxy_secret,
+                    "X-Forwarded-User": "owner@example.com",
+                    "X-Forwarded-Host": "evil.example, app.example.com",
+                    "Origin": "https://evil.example",
+                    "X-Requested-With": "perennote-app",
+                },
+            )
+            self.assertEqual(r_spoof_xfh.status_code, 403)
+
+            # Userinfo injection in X-Forwarded-Host fails closed
+            r_userinfo_xfh = await pclient.post(
+                "/api/people",
+                json={"name": "Userinfo XFH"},
+                headers={
+                    "X-Perennote-Proxy-Secret": proxy_secret,
+                    "X-Forwarded-User": "owner@example.com",
+                    "X-Forwarded-Host": "app.example.com@evil.example",
+                    "Origin": "https://evil.example",
+                    "X-Requested-With": "perennote-app",
+                },
+            )
+            self.assertEqual(r_userinfo_xfh.status_code, 403)
+
+            # Rightmost trusted host in X-Forwarded-Host succeeds for matching Origin
+            r_valid_xfh = await pclient.post(
+                "/api/people",
+                json={"name": "Trusted XFH"},
+                headers={
+                    "X-Perennote-Proxy-Secret": proxy_secret,
+                    "X-Forwarded-User": "owner@example.com",
+                    "X-Forwarded-Host": "evil.example, app.example.com",
+                    "Origin": "https://app.example.com",
+                    "X-Requested-With": "perennote-app",
+                },
+            )
+            self.assertEqual(r_valid_xfh.status_code, 201)
+
 
 class TestAsyncJobRunnerAndRecovery(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -586,6 +642,40 @@ class TestAsyncJobRunnerAndRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row.status, "stale_review_required")
             self.assertIn("Automatic retry is disabled", row.error)
         self.assertEqual(len(sent_records), 0)
+
+        # Fallback recovery when mail_transport is None still honors stale_sending_timeout
+        with open_workspace_session(self.engine, self.ws_id) as session:
+            session.add(
+                ScheduledJob(
+                    id="job-stale-no-transport",
+                    workspace_id=self.ws_id,
+                    status="sending",
+                    send_at=stale_started,
+                    sending_started_at=stale_started,
+                    to_addr="friend2@example.com",
+                    subject="Holiday Note 2",
+                    eml_blob_key="scheduled/job-stale-2.eml",
+                    created_at=stale_started,
+                    updated_at=stale_started,
+                )
+            )
+            session.commit()
+        runner_no_mt = jobs_mod.AsyncJobRunner(
+            engine=self.engine,
+            media_store=self.media_store,
+            mail_transport=None,
+            stale_sending_timeout=timedelta(minutes=5),
+            lock_path=self.base / "recovery-nomt.lock",
+            poll_interval_seconds=0.05,
+        )
+        counts = await runner_no_mt.recover_stale_jobs()
+        self.assertEqual(counts["scheduled_stale_review_required"], 1)
+        with open_workspace_session(self.engine, self.ws_id) as session:
+            row2 = session.scalars(
+                select(ScheduledJob).where(ScheduledJob.id == "job-stale-no-transport")
+            ).first()
+            assert row2 is not None
+            self.assertEqual(row2.status, "stale_review_required")
 
     async def test_timeout_transitions_to_timed_out_and_redacts_secrets_in_errors(self) -> None:
         registry = jobs_mod.JobRegistry()
@@ -1020,6 +1110,18 @@ class TestPRMAPIAndDatabasePolledSSE(unittest.IsolatedAsyncioTestCase):
                 upcoming_60_ids = {u["person_id"] for u in resp_60.json()["upcoming_occasions"]}
                 self.assertIn(p3, upcoming_60_ids)
 
+                # Updating occasion raw_date re-parses month/day/year
+                occs = (await client.get(f"/api/people/{p3}/occasion-dates")).json()["occasion_dates"]
+                self.assertEqual(len(occs), 1)
+                patched_occ = await client.patch(
+                    f"/api/occasion-dates/{occs[0]['id']}",
+                    json={"raw_date": "1995-12-25"},
+                    headers=CSRF_HEADERS,
+                )
+                self.assertEqual(patched_occ.status_code, 200)
+                occ_body = patched_occ.json()["occasion_date"]
+                self.assertEqual((occ_body["year"], occ_body["month"], occ_body["day"]), (1995, 12, 25))
+
     async def test_campaigns_ad_hoc_drafts_xor_target_mismatch_and_snapshotted_to_addrs(self) -> None:
         async with self.app.router.lifespan_context(self.app):
             async with httpx.AsyncClient(
@@ -1305,6 +1407,33 @@ class TestPRMAPIAndDatabasePolledSSE(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cancel1.json()["job"]["status"], "cancelled")
                 cancel2 = await client.post(f"/api/scheduled-jobs/{sj_id}/cancel", headers=CSRF_HEADERS)
                 self.assertEqual(cancel2.status_code, 409)
+
+                # Invalid target on /api/send must fail BEFORE transmitting SMTP
+                sent_before = len(self.sent_records)
+                r_bad_xor = await client.post(
+                    "/api/send",
+                    json={
+                        "person_id": p1,
+                        "household_id": hh,
+                        "mode": "live",
+                        "to": "maya@example.com",
+                        "note": {"subject": "Bad", "paragraphs": ["Hi"]},
+                    },
+                    headers=CSRF_HEADERS,
+                )
+                self.assertEqual(r_bad_xor.status_code, 422)
+                r_missing_person = await client.post(
+                    "/api/send",
+                    json={
+                        "person_id": "nonexistent-person-id",
+                        "mode": "live",
+                        "to": "maya@example.com",
+                        "note": {"subject": "Bad", "paragraphs": ["Hi"]},
+                    },
+                    headers=CSRF_HEADERS,
+                )
+                self.assertEqual(r_missing_person.status_code, 404)
+                self.assertEqual(len(self.sent_records), sent_before)
 
     async def test_templates_preview_and_xlsx_import_export_roundtrip(self) -> None:
         async with self.app.router.lifespan_context(self.app):
@@ -1605,6 +1734,15 @@ class TestPRMAPIAndDatabasePolledSSE(unittest.IsolatedAsyncioTestCase):
             api_404 = await client.get("/api/nonexistent-endpoint")
             self.assertEqual(api_404.status_code, 404)
             self.assertEqual(api_404.json()["detail"], "Not Found")
+
+            # Non-GET requests to unknown /api/* endpoints must also return 404 (not 405 from static catch-all)
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                resp = await client.request(method, "/api/nonexistent-endpoint", headers=CSRF_HEADERS)
+                self.assertEqual(resp.status_code, 404, f"Expected 404 for {method} /api/nonexistent-endpoint")
+
+            # Existing /api/* endpoints still return 405 for unsupported HTTP methods
+            health_post = await client.post("/api/health", headers=CSRF_HEADERS)
+            self.assertEqual(health_post.status_code, 405)
 
 
 class TestApacheProxyPassDeployment(unittest.TestCase):

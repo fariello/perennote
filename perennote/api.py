@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
+from starlette.routing import Match, Route
 
 from . import config as cfg_mod
 from . import mailer
@@ -1234,14 +1235,23 @@ def create_app(
         session.flush()
 
         created_channels: list[PersonChannel] = []
+        primary_seen_types: set[str] = set()
         for ch_in in payload.channels:
+            ctype = ch_in.channel_type.strip()
+            is_primary = bool(ch_in.is_primary)
+            if is_primary:
+                if ctype in primary_seen_types:
+                    for prev in created_channels:
+                        if prev.channel_type == ctype:
+                            prev.is_primary = False
+                primary_seen_types.add(ctype)
             ch = PersonChannel(
                 workspace_id=session.workspace_id,
                 person_id=person.id,
-                channel_type=ch_in.channel_type.strip(),
+                channel_type=ctype,
                 label=ch_in.label.strip(),
                 value=ch_in.value.strip(),
-                is_primary=ch_in.is_primary,
+                is_primary=is_primary,
                 verified=ch_in.verified,
                 source=ch_in.source.strip(),
                 created_at=now,
@@ -1574,7 +1584,8 @@ def create_app(
                 }
 
         now = utc_now()
-        salutation = opts.salutation_name.strip() or entry.name.split()[0]
+        name_parts = entry.name.split()
+        salutation = opts.salutation_name.strip() or (name_parts[0] if name_parts else "")
         person = Person(
             workspace_id=session.workspace_id,
             name=entry.name,
@@ -1859,6 +1870,17 @@ def create_app(
             raise HTTPException(status_code=422, detail="Invalid occasion_type.")
         if "recurrence" in updates and updates["recurrence"] not in VALID_RECURRENCES:
             raise HTTPException(status_code=422, detail="Invalid recurrence.")
+        if (
+            "raw_date" in updates
+            and "month" not in updates
+            and "day" not in updates
+            and updates["raw_date"]
+        ):
+            parsed_y, parsed_m, parsed_d = xlsx_io._parse_date_parts(str(updates["raw_date"]))
+            if "year" not in updates:
+                updates["year"] = parsed_y
+            updates["month"] = parsed_m
+            updates["day"] = parsed_d
         for field_name, val in updates.items():
             setattr(occ, field_name, val)
         occ.updated_at = utc_now()
@@ -2134,6 +2156,12 @@ def create_app(
         new_person_id = updates.get("person_id", item.person_id)
         new_household_id = updates.get("household_id", item.household_id)
         _validate_xor_target(new_person_id, new_household_id)
+        if "person_id" in updates and updates["person_id"]:
+            if session.scalars(select(Person).where(Person.id == updates["person_id"])).first() is None:
+                raise HTTPException(status_code=404, detail="Person not found in workspace.")
+        if "household_id" in updates and updates["household_id"]:
+            if session.scalars(select(Household).where(Household.id == updates["household_id"])).first() is None:
+                raise HTTPException(status_code=404, detail="Household not found in workspace.")
         if "decision" in updates and updates["decision"] not in VALID_DECISIONS:
             raise HTTPException(status_code=422, detail=f"Invalid decision: {updates['decision']!r}")
         for field_name, val in updates.items():
@@ -2253,6 +2281,12 @@ def create_app(
         new_person_id = updates.get("person_id", draft.person_id)
         new_household_id = updates.get("household_id", draft.household_id)
         _validate_xor_target(new_person_id, new_household_id)
+        if "person_id" in updates and updates["person_id"]:
+            if session.scalars(select(Person).where(Person.id == updates["person_id"])).first() is None:
+                raise HTTPException(status_code=404, detail="Person not found in workspace.")
+        if "household_id" in updates and updates["household_id"]:
+            if session.scalars(select(Household).where(Household.id == updates["household_id"])).first() is None:
+                raise HTTPException(status_code=404, detail="Household not found in workspace.")
 
         for field_name, val in updates.items():
             if field_name == "to_addrs":
@@ -2433,6 +2467,17 @@ def create_app(
             if payload.household_id is not None
             else (draft.household_id if draft else None)
         )
+        if person_id and household_id:
+            raise HTTPException(
+                status_code=422,
+                detail="Cannot specify both person_id and household_id.",
+            )
+        if person_id:
+            if session.scalars(select(Person).where(Person.id == person_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Person not found in workspace.")
+        if household_id:
+            if session.scalars(select(Household).where(Household.id == household_id)).first() is None:
+                raise HTTPException(status_code=404, detail="Household not found in workspace.")
 
         if payload.note is not None:
             raw_note = dict(payload.note)
@@ -2655,7 +2700,14 @@ def create_app(
             if ci is not None:
                 ci.decision = "Scheduled"
                 ci.updated_at = now
-        _handle_db_commit(session)
+        try:
+            _handle_db_commit(session)
+        except Exception:
+            try:
+                resolved_media_store.delete_blob(session.workspace_id, blob_key)
+            except Exception:
+                pass
+            raise
         return {"ok": True, "job": _serialize_scheduled_job(job)}
 
     @app.get("/api/scheduled-jobs/{job_id}")
@@ -2735,7 +2787,7 @@ def create_app(
     async def api_import_xlsx(
         file: UploadFile = File(...),
         overwrite: bool = Query(default=False),
-        session: WorkspaceScopedSession = Depends(get_workspace_session),
+        ctx: AuthContext = Depends(get_auth_context),
     ) -> dict[str, Any]:
         filename = (file.filename or "").strip()
         if filename and not filename.lower().endswith(".xlsx"):
@@ -2751,19 +2803,26 @@ def create_app(
         if not raw.startswith(b"PK\x03\x04"):
             raise HTTPException(status_code=400, detail="Uploaded file is not a valid .xlsx archive.")
 
-        with tempfile.TemporaryDirectory() as td:
-            tmp_xlsx = Path(td) / "upload.xlsx"
-            tmp_xlsx.write_bytes(raw)
-            try:
-                stats = xlsx_io.import_workspace_workbook(
-                    tmp_xlsx,
-                    session,
-                    overwrite_existing=overwrite,
-                    commit=True,
-                )
-            except Exception as exc:
-                session.rollback()
-                raise HTTPException(status_code=400, detail=f"Failed to import .xlsx: {exc}") from None
+        def _do_import_sync() -> dict[str, Any]:
+            with open_workspace_session(resolved_engine, ctx.workspace_id) as session:
+                with tempfile.TemporaryDirectory() as td:
+                    tmp_xlsx = Path(td) / "upload.xlsx"
+                    tmp_xlsx.write_bytes(raw)
+                    try:
+                        return xlsx_io.import_workspace_workbook(
+                            tmp_xlsx,
+                            session,
+                            overwrite_existing=overwrite,
+                            commit=True,
+                        )
+                    except Exception as exc:
+                        session.rollback()
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Failed to import .xlsx: {exc}",
+                        ) from None
+
+        stats = await asyncio.to_thread(_do_import_sync)
         return {"ok": True, "stats": stats}
 
     @app.get("/api/xlsx/export")
@@ -2854,8 +2913,8 @@ def create_app(
     # Optional static frontend dist mount (never shadows /api/* 404 responses)
     # -----------------------------------------------------------------------
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    def serve_static_dist(full_path: str) -> Response:
+    def serve_static_dist(request: Request) -> Response:
+        full_path = str(request.path_params.get("full_path") or "")
         clean = full_path.lstrip("/")
         if clean == "api" or clean.startswith("api/"):
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
@@ -2878,6 +2937,25 @@ def create_app(
                 return FileResponse(candidate)
 
         return FileResponse(index_html, headers={"Cache-Control": "no-cache"})
+
+    class _NonApiStaticRoute(Route):
+        """Catch-all static route that ignores ``/api`` paths so non-GET ``/api/*`` 404s are never turned into 405."""
+
+        def matches(self, scope: dict[str, Any]) -> tuple[Match, dict[str, Any]]:
+            if scope.get("type") == "http":
+                path = str(scope.get("path") or "")
+                if path == "/api" or path.startswith("/api/"):
+                    return Match.NONE, {}
+            return super().matches(scope)
+
+    app.router.routes.append(
+        _NonApiStaticRoute(
+            "/{full_path:path}",
+            endpoint=serve_static_dist,
+            methods=["GET", "HEAD"],
+            include_in_schema=False,
+        )
+    )
 
     return app
 
