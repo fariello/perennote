@@ -17,6 +17,7 @@ import type {
 import { getPrimaryEmail } from "../utils/searchIndex";
 import { PreviewMode, SandboxedPreview } from "../components/SandboxedPreview";
 import { ScheduleSendDialog } from "../components/ScheduleSendDialog";
+import { SocialShareDrawer } from "../components/SocialShareDrawer";
 
 export interface ComposerLaunchContext {
   personId?: string | null;
@@ -108,6 +109,7 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
   const [dialogOpen, setDialogOpen] = useState(false);
   const [dialogAction, setDialogAction] = useState<"send" | "schedule">("schedule");
   const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const [socialDrawerOpen, setSocialDrawerOpen] = useState(false);
 
   // LLM draft generation + SSE state
   const [selectedBackendId, setSelectedBackendId] = useState("");
@@ -833,6 +835,14 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  id="openSocialShareDrawerBtn"
+                  className="btn btn-sm"
+                  onClick={() => setSocialDrawerOpen(true)}
+                >
+                  Share &amp; Social
+                </button>
+                <button
+                  type="button"
                   id="openScheduleDialogBtn"
                   className="btn btn-sm"
                   onClick={() => {
@@ -1545,6 +1555,16 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
         onClose={() => setDialogOpen(false)}
         onSendNow={handleSendNow}
         onSchedule={handleScheduleSend}
+      />
+
+      <SocialShareDrawer
+        open={socialDrawerOpen}
+        draftId={activeDraftId}
+        subject={subject}
+        onEnsureDraftSaved={handleSaveDraft}
+        onActivityChanged={onActivityChanged}
+        onNotify={onNotify}
+        onClose={() => setSocialDrawerOpen(false)}
       />
     </section>
   );

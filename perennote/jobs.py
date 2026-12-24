@@ -54,18 +54,22 @@ from .models import (
     Interaction,
     InteractionParticipant,
     LLMBackend,
+    MediaAsset,
     Person,
     ScheduledJob,
     SentMessage,
     Signer,
     SignerGroup,
     SignerGroupMember,
+    SocialPost,
     Workspace,
     WorkspaceCredential,
     utc_now,
 )
 
 LLM_API_KEY_CREDENTIAL_PURPOSE = "llm_api_key"
+CARD_PNG_RENDER_JOB_TYPE = "card_png_render"
+LINKEDIN_PUBLISH_JOB_TYPE = "linkedin_publish"
 
 MAX_ERROR_LENGTH = 2000
 
@@ -1318,4 +1322,248 @@ def register_generation_job_handler(
             transport=transport,
             executable_overrides=executable_overrides,
         )
+    )
+
+
+def build_card_png_render_handler(
+    *,
+    media_store: MediaStoreAdapter,
+    paths: Any,
+    renderer: Any | None = None,
+) -> BackgroundJobHandler:
+    """Create the async ``card_png_render`` handler for ``background_jobs``."""
+    from .png_renderer import DEFAULT_PNG_SIZE, IsolatedPngRenderer, PngRenderError
+
+    effective_renderer = renderer if renderer is not None else IsolatedPngRenderer()
+
+    async def _handle_card_png_render(
+        session: WorkspaceScopedSession,
+        job: BackgroundJob,
+    ) -> dict[str, Any]:
+        try:
+            payload = json.loads(job.payload_json or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except json.JSONDecodeError:
+            payload = {}
+
+        draft_id = str(job.card_draft_id or payload.get("card_draft_id") or "").strip()
+        if not draft_id:
+            raise PngRenderError("card_png_render job is missing card_draft_id.")
+
+        draft = session.scalars(select(CardDraft).where(CardDraft.id == draft_id)).first()
+        if draft is None:
+            raise PngRenderError("Card draft was not found in this workspace.")
+
+        size = str(payload.get("size") or DEFAULT_PNG_SIZE)
+        omit_private_footer = bool(payload.get("omit_private_footer", True))
+        raw_timeout = payload.get("timeout_seconds")
+        timeout_override = (
+            float(raw_timeout)
+            if raw_timeout is not None
+            else float(job.timeout_seconds or 20)
+        )
+
+        return await effective_renderer.render_card_draft_to_media_asset(
+            session,
+            draft,
+            media_store=media_store,
+            paths=paths,
+            size=size,
+            omit_private_footer=omit_private_footer,
+            timeout_seconds=timeout_override,
+        )
+
+    return _handle_card_png_render
+
+
+def register_card_png_render_handler(
+    registry: JobRegistry,
+    *,
+    media_store: MediaStoreAdapter,
+    paths: Any,
+    renderer: Any | None = None,
+) -> None:
+    """Register the async ``card_png_render`` handler on ``registry``."""
+    registry.register_background(
+        CARD_PNG_RENDER_JOB_TYPE,
+        build_card_png_render_handler(
+            media_store=media_store,
+            paths=paths,
+            renderer=renderer,
+        ),
+    )
+
+
+def build_linkedin_publish_handler(
+    *,
+    media_store: MediaStoreAdapter,
+    social_registry: Any,
+    key_ring: crypto_mod.KeyRing | None = None,
+    key_ring_loader: Callable[[], crypto_mod.KeyRing] | None = None,
+) -> BackgroundJobHandler:
+    """Create the async ``linkedin_publish`` handler for ``background_jobs``.
+
+    Decrypts the workspace's LinkedIn OAuth tokens via canonical AAD, reads the
+    rendered PNG bytes from ``MediaStoreAdapter`` (when attached), publishes via
+    ``SocialPublisherAdapter``, logs one ``Interaction`` + ``InteractionParticipant``
+    rows on confirmed publish, and records redacted errors in ``social_posts``
+    without crashing the worker or blind-retrying duplicate posts.
+    """
+    from .social import (
+        LINKEDIN_PROVIDER_ID,
+        SocialPublishError,
+        load_linkedin_tokens,
+        record_social_interaction,
+        redact_social_error,
+    )
+
+    def _resolve_key_ring() -> crypto_mod.KeyRing:
+        if key_ring is not None:
+            return key_ring
+        if key_ring_loader is not None:
+            return key_ring_loader()
+        return crypto_mod.load_master_keyring()
+
+    async def _handle_linkedin_publish(
+        session: WorkspaceScopedSession,
+        job: BackgroundJob,
+    ) -> dict[str, Any]:
+        try:
+            payload = json.loads(job.payload_json or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except json.JSONDecodeError:
+            payload = {}
+
+        social_post_id = str(payload.get("social_post_id") or "").strip()
+        if not social_post_id:
+            raise SocialPublishError("linkedin_publish job is missing social_post_id.")
+
+        post = session.scalars(select(SocialPost).where(SocialPost.id == social_post_id)).first()
+        if post is None:
+            raise SocialPublishError("Social post record was not found in this workspace.")
+
+        provider_id = str(payload.get("provider_id") or post.platform or LINKEDIN_PROVIDER_ID).strip()
+        adapter = social_registry.get(provider_id)
+        if adapter is None:
+            err_msg = f"No social publisher adapter registered for provider {provider_id!r}."
+            post.status = "failed"
+            post.error = redact_social_error(err_msg)
+            post.updated_at = utc_now()
+            session.commit()
+            raise SocialPublishError(err_msg)
+
+        secrets_to_scrub: list[str] = []
+        try:
+            kr = _resolve_key_ring()
+            token = load_linkedin_tokens(session, key_ring=kr)
+            if token is None or not token.access_token:
+                raise SocialPublishError("LinkedIn account is not connected for this workspace.")
+            secrets_to_scrub.extend([token.access_token, token.refresh_token])
+
+            image_bytes: bytes | None = None
+            alt_text = ""
+            if post.media_asset_id:
+                asset = session.scalars(
+                    select(MediaAsset).where(MediaAsset.id == post.media_asset_id)
+                ).first()
+                if asset is None:
+                    raise SocialPublishError("Attached PNG media asset was not found in this workspace.")
+                image_bytes = media_store.get_blob(session.workspace_id, asset.blob_key)
+                alt_text = asset.alt_text or asset.original_filename or "Perennote card"
+
+            caption = post.caption
+            visibility = post.visibility or "connections"
+            draft_id = post.card_draft_id or job.card_draft_id
+            raw_recipients = payload.get("recipient_person_ids")
+            recipient_ids = (
+                [str(pid).strip() for pid in raw_recipients if str(pid).strip()]
+                if isinstance(raw_recipients, list)
+                else []
+            )
+
+            # Release read snapshot before awaiting external HTTP calls.
+            session.rollback()
+
+            publish_result = await adapter.publish_post(
+                token=token,
+                caption=caption,
+                image_bytes=image_bytes,
+                visibility=visibility,
+                alt_text=alt_text,
+            )
+
+            now = utc_now()
+            post_row = session.scalars(
+                select(SocialPost).where(SocialPost.id == social_post_id)
+            ).first()
+            if post_row is None:
+                raise SocialPublishError("Social post disappeared during publish.")
+            post_row.status = "published"
+            post_row.external_post_id = publish_result.external_post_id
+            post_row.external_url = publish_result.external_url
+            post_row.error = ""
+            post_row.published_at = now
+            post_row.updated_at = now
+
+            draft_row: CardDraft | None = None
+            if draft_id:
+                draft_row = session.scalars(
+                    select(CardDraft).where(CardDraft.id == draft_id)
+                ).first()
+
+            interaction = record_social_interaction(
+                session,
+                platform=provider_id,
+                caption=post_row.caption,
+                social_post_id=post_row.id,
+                card_draft=draft_row,
+                recipient_person_ids=recipient_ids or None,
+                occurred_at=now,
+            )
+            session.commit()
+
+            return {
+                "social_post_id": post_row.id,
+                "provider_id": provider_id,
+                "status": "published",
+                "external_post_id": post_row.external_post_id,
+                "external_url": post_row.external_url,
+                "image_urn": publish_result.image_urn,
+                "interaction_id": interaction.id if interaction is not None else None,
+            }
+        except Exception as exc:
+            redacted = redact_social_error(str(exc), secrets_to_scrub=secrets_to_scrub)
+            session.rollback()
+            post_row = session.scalars(
+                select(SocialPost).where(SocialPost.id == social_post_id)
+            ).first()
+            if post_row is not None:
+                post_row.status = "failed"
+                post_row.error = redacted
+                post_row.updated_at = utc_now()
+                session.commit()
+            raise SocialPublishError(redacted) from None
+
+    return _handle_linkedin_publish
+
+
+def register_linkedin_publish_handler(
+    registry: JobRegistry,
+    *,
+    media_store: MediaStoreAdapter,
+    social_registry: Any,
+    key_ring: crypto_mod.KeyRing | None = None,
+    key_ring_loader: Callable[[], crypto_mod.KeyRing] | None = None,
+) -> None:
+    """Register the async ``linkedin_publish`` handler on ``registry``."""
+    registry.register_background(
+        LINKEDIN_PUBLISH_JOB_TYPE,
+        build_linkedin_publish_handler(
+            media_store=media_store,
+            social_registry=social_registry,
+            key_ring=key_ring,
+            key_ring_loader=key_ring_loader,
+        ),
     )

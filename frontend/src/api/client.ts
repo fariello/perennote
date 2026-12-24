@@ -1,4 +1,5 @@
 import type {
+  BackgroundJobSnapshot,
   Campaign,
   CampaignItem,
   CampaignItemPayload,
@@ -15,6 +16,9 @@ import type {
   HouseholdPayload,
   Interaction,
   InteractionCreatePayload,
+  JobSseSnapshot,
+  LinkedInConnectionStatus,
+  LinkedInVisibility,
   LLMBackend,
   LLMBackendPayload,
   LLMCapabilities,
@@ -26,14 +30,18 @@ import type {
   PersonChannel,
   PersonChannelInput,
   PersonPayload,
+  PngSizePreset,
   PreviewResponse,
   ScheduledJob,
   SendOrSchedulePayload,
   SentMessage,
+  ShareAssistPayload,
+  ShareAssistPlatform,
   Signer,
   SignerGroup,
   SignerGroupPayload,
   SignerPayload,
+  SocialPost,
   StudioConfig,
   TodayUpcomingResponse,
   WorkspaceUpdatePayload,
@@ -988,6 +996,131 @@ class PerennoteApiClient {
   openJobEventSource(jobId: string): EventSource {
     const url = resolveApiUrl(`api/jobs/${encodeURIComponent(jobId)}/events`);
     return new EventSource(url, { withCredentials: true });
+  }
+
+  async getJobStatus(jobId: string): Promise<JobSseSnapshot> {
+    const res = await this.request<{ job: JobSseSnapshot }>(
+      `api/jobs/${encodeURIComponent(jobId)}`,
+    );
+    return res.job;
+  }
+
+  // Card-to-PNG Rendering, Share Assist, and LinkedIn Publishing
+  async enqueuePngRender(
+    draftId: string,
+    payload: {
+      size: PngSizePreset;
+      omit_private_footer: boolean;
+      timeout_seconds?: number;
+    },
+  ): Promise<BackgroundJobSnapshot> {
+    const res = await this.request<{ job: BackgroundJobSnapshot }>(
+      `api/card-drafts/${encodeURIComponent(draftId)}/render-png`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+    return res.job;
+  }
+
+  async fetchPngRenderBlob(mediaAssetId: string): Promise<{ blob: Blob; filename: string }> {
+    const url = resolveApiUrl(`api/png-renders/${encodeURIComponent(mediaAssetId)}`);
+    const response = await fetch(url, {
+      method: "GET",
+      credentials: "same-origin",
+    });
+    if (!response.ok) {
+      const detail = await extractErrorDetail(response);
+      throw new ApiError(response.status, detail);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("content-disposition") || "";
+    const match = /filename="?([^"]+)"?/i.exec(disposition);
+    const filename = match ? match[1] : `perennote-card-${mediaAssetId.slice(0, 8)}.png`;
+    return { blob, filename };
+  }
+
+  async getShareAssist(
+    draftId: string,
+    opts?: { omit_private_footer?: boolean; media_asset_id?: string | null },
+  ): Promise<ShareAssistPayload> {
+    return this.request<ShareAssistPayload>(
+      `api/card-drafts/${encodeURIComponent(draftId)}/share-assist`,
+      {
+        query: {
+          omit_private_footer: opts?.omit_private_footer ?? true,
+          media_asset_id: opts?.media_asset_id || undefined,
+        },
+      },
+    );
+  }
+
+  async logShareAssist(payload: {
+    card_draft_id?: string | null;
+    media_asset_id?: string | null;
+    platform: ShareAssistPlatform;
+    caption: string;
+    recipient_person_ids?: string[];
+    summary?: string;
+  }): Promise<{
+    ok: boolean;
+    social_post: SocialPost;
+    interaction: Interaction | null;
+  }> {
+    return this.request("api/share-assist/log", {
+      method: "POST",
+      body: payload,
+    });
+  }
+
+  async getLinkedInStatus(cardDraftId?: string | null): Promise<{
+    connection: LinkedInConnectionStatus;
+    posts: SocialPost[];
+  }> {
+    return this.request("api/social/linkedin/status", {
+      query: { card_draft_id: cardDraftId || undefined },
+    });
+  }
+
+  async startLinkedInConnect(): Promise<{
+    provider: string;
+    authorize_url: string;
+    state: string;
+    code_challenge_method: string;
+    expires_in_seconds: number;
+  }> {
+    return this.request("api/social/linkedin/connect", {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  async disconnectLinkedIn(): Promise<{
+    ok: boolean;
+    disconnected: boolean;
+    connection: LinkedInConnectionStatus;
+  }> {
+    return this.request("api/social/linkedin/disconnect", {
+      method: "DELETE",
+    });
+  }
+
+  async publishToLinkedIn(payload: {
+    card_draft_id: string;
+    media_asset_id?: string | null;
+    caption: string;
+    visibility: LinkedInVisibility;
+    recipient_person_ids?: string[];
+    confirm_publish: boolean;
+  }): Promise<{
+    job: BackgroundJobSnapshot;
+    social_post: SocialPost;
+  }> {
+    return this.request("api/social/linkedin/publish", {
+      method: "POST",
+      body: payload,
+    });
   }
 }
 

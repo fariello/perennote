@@ -36,6 +36,8 @@ from . import llm_providers
 from . import mailer
 from . import media_pipeline
 from . import net_guard
+from . import png_renderer as png_renderer_mod
+from . import social as social_mod
 from . import xlsx_io
 from .auth import (
     AuthAdapter,
@@ -53,13 +55,17 @@ from .db_session import (
     resolve_database_url,
 )
 from .jobs import (
+    CARD_PNG_RENDER_JOB_TYPE,
+    LINKEDIN_PUBLISH_JOB_TYPE,
     LLM_API_KEY_CREDENTIAL_PURPOSE,
     AsyncJobRunner,
     GenerationRateCapHook,
     JobRegistry,
     record_sent_email_interaction,
     redact_job_error,
+    register_card_png_render_handler,
     register_generation_job_handler,
+    register_linkedin_publish_handler,
     resolve_target_person_ids,
 )
 from .mail_transport import MailTransportAdapter, MailTransportError, SMTPMailTransportAdapter
@@ -92,6 +98,7 @@ from .models import (
     Signer,
     SignerGroup,
     SignerGroupMember,
+    SocialPost,
     Workspace,
     WorkspaceCredential,
     new_id,
@@ -631,6 +638,45 @@ def _serialize_generation_job(job: GenerationJob) -> dict[str, Any]:
     }
 
 
+def _serialize_background_job(job: BackgroundJob) -> dict[str, Any]:
+    return {
+        "id": job.id,
+        "job_id": job.id,
+        "job_kind": "background",
+        "workspace_id": job.workspace_id,
+        "card_draft_id": job.card_draft_id,
+        "job_type": job.job_type,
+        "status": job.status,
+        "result": _parse_json_obj(job.result_json) if job.status == "succeeded" else {},
+        "error": redact_job_error(job.error),
+        "timeout_seconds": int(job.timeout_seconds or 60),
+        "terminal": job.status in ASYNC_TERMINAL_STATUSES,
+        "started_at": _iso_dt(job.started_at),
+        "finished_at": _iso_dt(job.finished_at),
+        "created_at": _iso_dt(job.created_at),
+        "updated_at": _iso_dt(job.updated_at),
+    }
+
+
+def _serialize_social_post(post: SocialPost) -> dict[str, Any]:
+    return {
+        "id": post.id,
+        "workspace_id": post.workspace_id,
+        "card_draft_id": post.card_draft_id,
+        "media_asset_id": post.media_asset_id,
+        "platform": post.platform,
+        "visibility": post.visibility,
+        "caption": post.caption,
+        "status": post.status,
+        "external_post_id": post.external_post_id,
+        "external_url": post.external_url,
+        "error": redact_job_error(post.error),
+        "published_at": _iso_dt(post.published_at),
+        "created_at": _iso_dt(post.created_at),
+        "updated_at": _iso_dt(post.updated_at),
+    }
+
+
 def _read_job_snapshot(engine: Engine, workspace_id: str, job_id: str) -> dict[str, Any] | None:
     """Open and immediately close a short-lived ``WorkspaceScopedSession`` to fetch a redacted job snapshot."""
     with open_workspace_session(engine, workspace_id) as session:
@@ -1159,6 +1205,57 @@ class ApplyGenerationVariantRequest(BaseModel):
     template: str | None = None
 
 
+class RenderPngRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    size: str = Field(default=png_renderer_mod.DEFAULT_PNG_SIZE, max_length=32)
+    omit_private_footer: bool = True
+    timeout_seconds: float = Field(
+        default=png_renderer_mod.DEFAULT_PNG_TIMEOUT_SECONDS,
+        ge=0.2,
+        le=120.0,
+    )
+
+
+class ShareAssistLogRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    card_draft_id: str | None = None
+    media_asset_id: str | None = None
+    platform: str = Field(..., min_length=1, max_length=32)
+    caption: str = Field(default="", max_length=10000)
+    recipient_person_ids: list[str] = Field(default_factory=list)
+    summary: str = Field(default="", max_length=2000)
+    occurred_at: datetime | None = None
+
+
+class LinkedInConnectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    redirect_uri: str | None = Field(default=None, max_length=2048)
+    scope: str | None = Field(default=None, max_length=512)
+
+
+class LinkedInCallbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(..., min_length=1, max_length=2048)
+    state: str = Field(..., min_length=1, max_length=512)
+    redirect_uri: str | None = Field(default=None, max_length=2048)
+
+
+class LinkedInPublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    card_draft_id: str = Field(..., min_length=1, max_length=128)
+    media_asset_id: str | None = Field(default=None, max_length=128)
+    caption: str = Field(..., min_length=1, max_length=3000)
+    visibility: str = Field(default="connections", max_length=32)
+    recipient_person_ids: list[str] = Field(default_factory=list)
+    confirm_publish: bool = False
+    timeout_seconds: int = Field(default=30, ge=1, le=120)
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
@@ -1190,6 +1287,12 @@ def create_app(
     llm_http_transport: httpx.AsyncBaseTransport | None = None,
     llm_cli_executables: Mapping[str, str] | None = None,
     llm_pre_enqueue_hook: GenerationRateCapHook | None = None,
+    png_renderer: png_renderer_mod.IsolatedPngRenderer | None = None,
+    social_registry: social_mod.SocialAdapterRegistry | None = None,
+    linkedin_config: social_mod.LinkedInOAuthConfig | None = None,
+    linkedin_http_transport: httpx.AsyncBaseTransport | None = None,
+    oauth_state_store: social_mod.OAuthStateStore | None = None,
+    social_credential_auth_hook: Callable[[AuthContext], None] | None = None,
 ) -> FastAPI:
     """Create and wire the Perennote v1.0.0 FastAPI ASGI application."""
     paths = cfg_mod.PerennotePaths.from_data_dir(
@@ -1206,6 +1309,22 @@ def create_app(
     )
     resolved_auth: AuthAdapter = auth_adapter or build_auth_adapter_from_env(resolved_engine)
     resolved_registry = job_registry or JobRegistry()
+    resolved_png_renderer = png_renderer or png_renderer_mod.IsolatedPngRenderer()
+    resolved_linkedin_config = (
+        linkedin_config
+        if linkedin_config is not None
+        else social_mod.LinkedInOAuthConfig.from_env()
+    )
+    resolved_social_registry = social_registry or social_mod.SocialAdapterRegistry()
+    if resolved_social_registry.get(social_mod.LINKEDIN_PROVIDER_ID) is None:
+        resolved_social_registry.register(
+            social_mod.LinkedInPublisher(
+                resolved_linkedin_config,
+                transport=linkedin_http_transport,
+            )
+        )
+    resolved_oauth_state_store = oauth_state_store or social_mod.OAuthStateStore()
+
     if resolved_registry.get_generation() is None:
         register_generation_job_handler(
             resolved_registry,
@@ -1215,6 +1334,21 @@ def create_app(
             resolver=net_guard_resolver,
             transport=llm_http_transport,
             executable_overrides=llm_cli_executables,
+        )
+    if resolved_registry.get_background(CARD_PNG_RENDER_JOB_TYPE) is None:
+        register_card_png_render_handler(
+            resolved_registry,
+            media_store=resolved_media_store,
+            paths=paths,
+            renderer=resolved_png_renderer,
+        )
+    if resolved_registry.get_background(LINKEDIN_PUBLISH_JOB_TYPE) is None:
+        register_linkedin_publish_handler(
+            resolved_registry,
+            media_store=resolved_media_store,
+            social_registry=resolved_social_registry,
+            key_ring=key_ring,
+            key_ring_loader=key_ring_loader,
         )
 
     def _resolve_key_ring() -> crypto_mod.KeyRing:
@@ -1302,6 +1436,10 @@ def create_app(
     app.state.job_runner = resolved_runner
     app.state.static_dist_dir = resolved_dist
     app.state.llm_pre_enqueue_hook = llm_pre_enqueue_hook
+    app.state.png_renderer = resolved_png_renderer
+    app.state.social_registry = resolved_social_registry
+    app.state.oauth_state_store = resolved_oauth_state_store
+    app.state.social_credential_auth_hook = social_credential_auth_hook
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Callable[..., Any]) -> Response:
@@ -4839,6 +4977,545 @@ def create_app(
         job.updated_at = now
         _handle_db_commit(session)
         return {"ok": True, "draft": _serialize_draft(draft), "variant": chosen}
+
+    # -----------------------------------------------------------------------
+    # Card-to-PNG rendering, Share Assist, and official LinkedIn OAuth/Publish
+    # -----------------------------------------------------------------------
+
+    def _require_social_credential_owner(ctx: AuthContext) -> None:
+        hook = getattr(app.state, "social_credential_auth_hook", None)
+        if hook is not None:
+            hook(ctx)
+            return
+        if ctx.role != "owner" and not ctx.is_instance_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="Workspace owner role is required to connect or disconnect LinkedIn credentials.",
+            )
+
+    def _get_linkedin_publisher() -> social_mod.SocialPublisherAdapter:
+        adapter = resolved_social_registry.get(social_mod.LINKEDIN_PROVIDER_ID)
+        if adapter is None:
+            raise HTTPException(status_code=503, detail="LinkedIn publisher adapter is unavailable.")
+        return adapter
+
+    def _get_linkedin_config() -> social_mod.LinkedInOAuthConfig:
+        adapter = resolved_social_registry.get(social_mod.LINKEDIN_PROVIDER_ID)
+        cfg = getattr(adapter, "config", None)
+        if isinstance(cfg, social_mod.LinkedInOAuthConfig):
+            return cfg
+        return resolved_linkedin_config
+
+    @app.post("/api/card-drafts/{draft_id}/render-png", status_code=201)
+    def api_enqueue_card_png_render(
+        draft_id: str,
+        payload: RenderPngRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        draft = session.scalars(select(CardDraft).where(CardDraft.id == draft_id)).first()
+        if draft is None:
+            raise HTTPException(status_code=404, detail="Card draft not found.")
+        try:
+            size_label, _, _ = png_renderer_mod.parse_png_size(payload.size)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        now = utc_now()
+        timeout_sec = max(1, int(round(float(payload.timeout_seconds))))
+        job_payload = {
+            "card_draft_id": draft.id,
+            "size": size_label,
+            "omit_private_footer": bool(payload.omit_private_footer),
+            "timeout_seconds": float(payload.timeout_seconds),
+        }
+        job = BackgroundJob(
+            workspace_id=ctx.workspace_id,
+            job_type=CARD_PNG_RENDER_JOB_TYPE,
+            card_draft_id=draft.id,
+            status="queued",
+            payload_json=json.dumps(job_payload, ensure_ascii=False),
+            result_json="{}",
+            error="",
+            timeout_seconds=timeout_sec,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        _handle_db_commit(session)
+        return {"job": _serialize_background_job(job)}
+
+    @app.get("/api/png-renders/{media_asset_id}")
+    def api_download_png_render(
+        media_asset_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> Response:
+        asset = session.scalars(
+            select(MediaAsset).where(
+                MediaAsset.id == media_asset_id,
+                MediaAsset.asset_kind == png_renderer_mod.PNG_RENDER_ASSET_KIND,
+            )
+        ).first()
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Rendered PNG asset not found.")
+        try:
+            png_bytes = resolved_media_store.get_blob(session.workspace_id, asset.blob_key)
+        except BlobNotFoundError:
+            raise HTTPException(status_code=404, detail="Rendered PNG blob not found.") from None
+
+        raw_name = Path(asset.original_filename or "").name
+        cleaned_stem = png_renderer_mod._SAFE_FILENAME_RE.sub("-", Path(raw_name).stem).strip(".-_")
+        if cleaned_stem:
+            safe_name = f"{cleaned_stem[:96]}.png"
+        else:
+            safe_name = png_renderer_mod.sanitize_png_filename(
+                asset.id[:12],
+                f"{asset.width or 1200}x{asset.height or 630}",
+            )
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'",
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'attachment; filename="{safe_name}"',
+            },
+        )
+
+    @app.get("/api/card-drafts/{draft_id}/share-assist")
+    def api_get_share_assist(
+        draft_id: str,
+        omit_private_footer: bool = Query(default=True),
+        media_asset_id: str | None = Query(default=None),
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        draft = session.scalars(select(CardDraft).where(CardDraft.id == draft_id)).first()
+        if draft is None:
+            raise HTTPException(status_code=404, detail="Card draft not found.")
+
+        png_asset: MediaAsset | None = None
+        if media_asset_id:
+            png_asset = session.scalars(
+                select(MediaAsset).where(
+                    MediaAsset.id == media_asset_id,
+                    MediaAsset.asset_kind == png_renderer_mod.PNG_RENDER_ASSET_KIND,
+                )
+            ).first()
+            if png_asset is None:
+                raise HTTPException(status_code=404, detail="Rendered PNG asset not found.")
+        else:
+            last_job = session.scalars(
+                select(BackgroundJob)
+                .where(
+                    BackgroundJob.card_draft_id == draft.id,
+                    BackgroundJob.job_type == CARD_PNG_RENDER_JOB_TYPE,
+                    BackgroundJob.status == "succeeded",
+                )
+                .order_by(BackgroundJob.finished_at.desc(), BackgroundJob.created_at.desc())
+                .limit(1)
+            ).first()
+            if last_job is not None:
+                res = _parse_json_obj(last_job.result_json)
+                last_asset_id = str(res.get("media_asset_id") or "").strip()
+                if last_asset_id:
+                    png_asset = session.scalars(
+                        select(MediaAsset).where(
+                            MediaAsset.id == last_asset_id,
+                            MediaAsset.asset_kind == png_renderer_mod.PNG_RENDER_ASSET_KIND,
+                        )
+                    ).first()
+
+        ws = session.scalars(select(Workspace).where(Workspace.id == ctx.workspace_id)).first()
+        profile = _workspace_profile_dict(ws, cfg_mod.load_profile(paths))
+        signer_group_data = (
+            card_renderer.load_signer_group_render_data(
+                session,
+                draft.signer_group_id,
+                resolved_media_store,
+            )
+            if draft.signer_group_id
+            else None
+        )
+        return social_mod.build_share_assist_payload(
+            session,
+            draft,
+            profile=profile,
+            signer_group_data=signer_group_data,
+            omit_private_footer=omit_private_footer,
+            png_asset=png_asset,
+        )
+
+    @app.post("/api/share-assist/log", status_code=201)
+    def api_log_share_assist(
+        payload: ShareAssistLogRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        platform = payload.platform.strip().lower()
+        if platform not in social_mod.VALID_SHARE_ASSIST_PLATFORMS:
+            allowed = ", ".join(social_mod.VALID_SHARE_ASSIST_PLATFORMS)
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported Share Assist platform {payload.platform!r}; expected one of: {allowed}.",
+            )
+
+        draft: CardDraft | None = None
+        if payload.card_draft_id:
+            draft = session.scalars(
+                select(CardDraft).where(CardDraft.id == payload.card_draft_id)
+            ).first()
+            if draft is None:
+                raise HTTPException(status_code=404, detail="Card draft not found.")
+
+        if payload.media_asset_id:
+            asset = session.scalars(
+                select(MediaAsset).where(MediaAsset.id == payload.media_asset_id)
+            ).first()
+            if asset is None:
+                raise HTTPException(status_code=404, detail="Media asset not found.")
+
+        recipient_ids: list[str] = []
+        if payload.recipient_person_ids:
+            cleaned = list(
+                dict.fromkeys(str(pid).strip() for pid in payload.recipient_person_ids if str(pid).strip())
+            )
+            found = list(session.scalars(select(Person).where(Person.id.in_(cleaned))).all())
+            if len(found) != len(cleaned):
+                raise HTTPException(
+                    status_code=404,
+                    detail="One or more recipient_person_ids were not found in this workspace.",
+                )
+            recipient_ids = cleaned
+        elif draft is not None:
+            recipient_ids = resolve_target_person_ids(
+                session,
+                person_id=draft.person_id,
+                household_id=draft.household_id,
+            )
+
+        if not recipient_ids:
+            raise HTTPException(
+                status_code=422,
+                detail="At least one workspace recipient person is required to log a Share Assist share.",
+            )
+
+        now = _as_utc(payload.occurred_at) or utc_now()
+        post = SocialPost(
+            workspace_id=ctx.workspace_id,
+            card_draft_id=draft.id if draft is not None else None,
+            media_asset_id=payload.media_asset_id,
+            platform=platform,
+            visibility="manual",
+            caption=payload.caption,
+            status="share_assisted",
+            external_post_id="",
+            external_url="",
+            error="",
+            published_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(post)
+        session.flush()
+
+        interaction = social_mod.record_social_interaction(
+            session,
+            platform=platform,
+            caption=payload.caption,
+            social_post_id=post.id,
+            card_draft=draft,
+            recipient_person_ids=recipient_ids,
+            summary=payload.summary,
+            occurred_at=now,
+        )
+        _handle_db_commit(session)
+
+        serialized_interaction: dict[str, Any] | None = None
+        if interaction is not None:
+            parts = list(
+                session.scalars(
+                    select(InteractionParticipant).where(
+                        InteractionParticipant.interaction_id == interaction.id
+                    )
+                ).all()
+            )
+            p_ids = [pt.person_id for pt in parts]
+            people_map = {
+                p.id: p for p in session.scalars(select(Person).where(Person.id.in_(p_ids))).all()
+            }
+            serialized_interaction = _serialize_interaction(
+                interaction,
+                [(pt, people_map.get(pt.person_id)) for pt in parts],
+            )
+
+        return {
+            "ok": True,
+            "social_post": _serialize_social_post(post),
+            "interaction": serialized_interaction,
+        }
+
+    @app.get("/api/social/linkedin/status")
+    def api_linkedin_status(
+        card_draft_id: str | None = Query(default=None),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        status_payload = social_mod.get_linkedin_connection_status(
+            session,
+            config=_get_linkedin_config(),
+        )
+        stmt = select(SocialPost).where(SocialPost.platform == social_mod.LINKEDIN_PROVIDER_ID)
+        if card_draft_id:
+            stmt = stmt.where(SocialPost.card_draft_id == card_draft_id)
+        posts = list(
+            session.scalars(
+                stmt.order_by(SocialPost.created_at.desc(), SocialPost.id.desc()).limit(20)
+            ).all()
+        )
+        return {
+            "connection": status_payload,
+            "posts": [_serialize_social_post(p) for p in posts],
+        }
+
+    @app.post("/api/social/linkedin/connect")
+    def api_linkedin_connect(
+        payload: LinkedInConnectRequest | None = None,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        _require_social_credential_owner(ctx)
+        adapter = _get_linkedin_publisher()
+        cfg = _get_linkedin_config()
+        try:
+            valid_redirect = social_mod.validate_configured_redirect_uri(
+                payload.redirect_uri if payload is not None else None,
+                expected_redirect_uri=cfg.redirect_uri,
+            )
+            pending = resolved_oauth_state_store.issue(
+                workspace_id=ctx.workspace_id,
+                user_id=ctx.user_id,
+                provider_id=social_mod.LINKEDIN_PROVIDER_ID,
+                redirect_uri=valid_redirect,
+            )
+            authorize_url = adapter.build_authorize_url(
+                state=pending.state,
+                code_challenge=pending.code_challenge,
+                redirect_uri=valid_redirect,
+                scope=payload.scope if payload is not None else None,
+            )
+        except social_mod.SocialError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+        return {
+            "provider": social_mod.LINKEDIN_PROVIDER_ID,
+            "authorize_url": authorize_url,
+            "state": pending.state,
+            "code_challenge_method": "S256",
+            "expires_in_seconds": resolved_oauth_state_store.ttl_seconds,
+        }
+
+    async def _complete_linkedin_callback(
+        *,
+        code: str,
+        state: str,
+        redirect_uri: str | None,
+        ctx: AuthContext,
+    ) -> dict[str, Any]:
+        _require_social_credential_owner(ctx)
+        adapter = _get_linkedin_publisher()
+        cfg = _get_linkedin_config()
+        try:
+            valid_redirect = social_mod.validate_configured_redirect_uri(
+                redirect_uri,
+                expected_redirect_uri=cfg.redirect_uri,
+            )
+            pending = resolved_oauth_state_store.consume(
+                state=state,
+                workspace_id=ctx.workspace_id,
+                user_id=ctx.user_id,
+                provider_id=social_mod.LINKEDIN_PROVIDER_ID,
+                redirect_uri=valid_redirect,
+            )
+            token_bundle = await adapter.exchange_code(
+                code=code,
+                code_verifier=pending.code_verifier,
+                redirect_uri=pending.redirect_uri,
+            )
+        except social_mod.SocialError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+        kr = _resolve_key_ring()
+        with open_workspace_session(resolved_engine, ctx.workspace_id) as session:
+            social_mod.store_linkedin_tokens(session, token_bundle, key_ring=kr)
+            _handle_db_commit(session)
+            connection = social_mod.get_linkedin_connection_status(session, config=cfg)
+
+        return {"ok": True, "connection": connection}
+
+    @app.get("/api/social/linkedin/callback")
+    async def api_linkedin_callback_get(
+        code: str = Query(default=""),
+        state: str = Query(default=""),
+        error: str = Query(default=""),
+        error_description: str = Query(default=""),
+        redirect_uri: str | None = Query(default=None),
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        if error:
+            safe_err = social_mod.redact_social_error(f"{error}: {error_description}")
+            raise HTTPException(status_code=400, detail=f"LinkedIn OAuth refused: {safe_err}")
+        if not code.strip():
+            raise HTTPException(status_code=400, detail="Missing OAuth authorization code.")
+        return await _complete_linkedin_callback(
+            code=code,
+            state=state,
+            redirect_uri=redirect_uri,
+            ctx=ctx,
+        )
+
+    @app.post("/api/social/linkedin/callback")
+    async def api_linkedin_callback_post(
+        payload: LinkedInCallbackRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        return await _complete_linkedin_callback(
+            code=payload.code,
+            state=payload.state,
+            redirect_uri=payload.redirect_uri,
+            ctx=ctx,
+        )
+
+    @app.delete("/api/social/linkedin/disconnect")
+    @app.post("/api/social/linkedin/disconnect")
+    async def api_linkedin_disconnect(
+        ctx: AuthContext = Depends(get_auth_context),
+    ) -> dict[str, Any]:
+        _require_social_credential_owner(ctx)
+        adapter = _get_linkedin_publisher()
+        await adapter.disconnect(token=None)
+        with open_workspace_session(resolved_engine, ctx.workspace_id) as session:
+            removed = social_mod.disconnect_linkedin_credential(session)
+            _handle_db_commit(session)
+            connection = social_mod.get_linkedin_connection_status(
+                session,
+                config=_get_linkedin_config(),
+            )
+        return {"ok": True, "disconnected": removed, "connection": connection}
+
+    @app.post("/api/social/linkedin/publish", status_code=201)
+    def api_linkedin_publish(
+        payload: LinkedInPublishRequest,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        if not payload.confirm_publish:
+            raise HTTPException(
+                status_code=422,
+                detail="Explicit human confirmation (confirm_publish=true) is required before publishing to LinkedIn.",
+            )
+        try:
+            clean_visibility, _ = social_mod.normalize_linkedin_visibility(payload.visibility)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        conn_status = social_mod.get_linkedin_connection_status(
+            session,
+            config=_get_linkedin_config(),
+        )
+        if not conn_status["connected"]:
+            raise HTTPException(
+                status_code=422,
+                detail="LinkedIn account is not connected for this workspace.",
+            )
+
+        draft = session.scalars(
+            select(CardDraft).where(CardDraft.id == payload.card_draft_id)
+        ).first()
+        if draft is None:
+            raise HTTPException(status_code=404, detail="Card draft not found.")
+
+        if payload.media_asset_id:
+            asset = session.scalars(
+                select(MediaAsset).where(MediaAsset.id == payload.media_asset_id)
+            ).first()
+            if asset is None:
+                raise HTTPException(status_code=404, detail="Media asset not found.")
+
+        recipient_ids: list[str] = []
+        if payload.recipient_person_ids:
+            cleaned = list(
+                dict.fromkeys(str(pid).strip() for pid in payload.recipient_person_ids if str(pid).strip())
+            )
+            found = list(session.scalars(select(Person).where(Person.id.in_(cleaned))).all())
+            if len(found) != len(cleaned):
+                raise HTTPException(
+                    status_code=404,
+                    detail="One or more recipient_person_ids were not found in this workspace.",
+                )
+            recipient_ids = cleaned
+
+        now = utc_now()
+        post = SocialPost(
+            workspace_id=ctx.workspace_id,
+            card_draft_id=draft.id,
+            media_asset_id=payload.media_asset_id,
+            platform=social_mod.LINKEDIN_PROVIDER_ID,
+            visibility=clean_visibility,
+            caption=payload.caption.strip(),
+            status="queued",
+            external_post_id="",
+            external_url="",
+            error="",
+            published_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(post)
+        session.flush()
+
+        job_payload = {
+            "social_post_id": post.id,
+            "provider_id": social_mod.LINKEDIN_PROVIDER_ID,
+            "card_draft_id": draft.id,
+            "media_asset_id": payload.media_asset_id,
+            "recipient_person_ids": recipient_ids,
+        }
+        job = BackgroundJob(
+            workspace_id=ctx.workspace_id,
+            job_type=LINKEDIN_PUBLISH_JOB_TYPE,
+            card_draft_id=draft.id,
+            status="queued",
+            payload_json=json.dumps(job_payload, ensure_ascii=False),
+            result_json="{}",
+            error="",
+            timeout_seconds=int(payload.timeout_seconds),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        _handle_db_commit(session)
+        return {
+            "job": _serialize_background_job(job),
+            "social_post": _serialize_social_post(post),
+        }
+
+    @app.get("/api/social/posts")
+    def api_list_social_posts(
+        card_draft_id: str | None = Query(default=None),
+        platform: str | None = Query(default=None),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        stmt = select(SocialPost)
+        if card_draft_id:
+            stmt = stmt.where(SocialPost.card_draft_id == card_draft_id)
+        if platform:
+            stmt = stmt.where(SocialPost.platform == platform.strip().lower())
+        rows = list(
+            session.scalars(
+                stmt.order_by(SocialPost.created_at.desc(), SocialPost.id.desc()).limit(50)
+            ).all()
+        )
+        return {"posts": [_serialize_social_post(p) for p in rows]}
 
     # -----------------------------------------------------------------------
     # Jobs inspection and DB-polled SSE (short-lived session per tick)

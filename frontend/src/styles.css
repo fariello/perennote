@@ -796,3 +796,60 @@ textarea {
   font-size: 0.78rem;
   color: var(--ink-faint);
 }
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 22, 24, 0.45);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 220;
+}
+
+.drawer-panel {
+  width: 100%;
+  max-width: 640px;
+  height: 100%;
+  overflow-y: auto;
+  background: var(--white);
+  border-left: 1px solid var(--rule);
+  padding: 1.15rem 1.25rem;
+  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.16);
+}
+
+.drawer-section {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: var(--paper);
+  padding: 0.85rem 0.95rem;
+  margin-bottom: 0.9rem;
+}
+
+.png-preview-box {
+  margin-top: 0.65rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: var(--white);
+  padding: 0.5rem;
+  text-align: center;
+}
+
+.png-preview-img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+  border-radius: 3px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

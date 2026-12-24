@@ -112,11 +112,108 @@ export interface JobSseSnapshot {
   job_type: string;
   status: string;
   error: string;
+  result?: Record<string, unknown>;
   variants_count?: number;
   started_at?: string | null;
   finished_at?: string | null;
   updated_at?: string | null;
   terminal: boolean;
+}
+
+export type PngSizePreset = "1200x630" | "1080x1080";
+
+export type ShareAssistPlatform =
+  | "facebook_personal"
+  | "linkedin_dm"
+  | "sms"
+  | "whatsapp";
+
+export type LinkedInVisibility = "connections" | "public";
+
+export interface BackgroundJobSnapshot {
+  id: string;
+  job_id: string;
+  job_kind: string;
+  workspace_id: string;
+  card_draft_id: string | null;
+  job_type: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "timed_out" | string;
+  result: Record<string, unknown>;
+  error: string;
+  timeout_seconds: number;
+  terminal: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface PngRenderResult {
+  media_asset_id: string;
+  card_draft_id: string;
+  blob_key: string;
+  content_type: string;
+  byte_size: number;
+  width: number;
+  height: number;
+  size: PngSizePreset | string;
+  sha256: string;
+  filename: string;
+  omit_private_footer: boolean;
+  download_url: string;
+}
+
+export interface ShareAssistProfileLink {
+  label: string;
+  channel_type: string;
+  url: string | null;
+  blocked_unsafe: boolean;
+}
+
+export interface ShareAssistRecipient {
+  person_id: string;
+  name: string;
+  profile_links: ShareAssistProfileLink[];
+}
+
+export interface ShareAssistPayload {
+  card_draft_id: string;
+  omit_private_footer: boolean;
+  captions: Record<ShareAssistPlatform, string>;
+  png_media_asset_id: string | null;
+  png_download_url: string | null;
+  recipients: ShareAssistRecipient[];
+  recipient_person_ids: string[];
+  honest_limits_notice: string;
+}
+
+export interface SocialPost {
+  id: string;
+  workspace_id: string;
+  card_draft_id: string | null;
+  media_asset_id: string | null;
+  platform: string;
+  visibility: string;
+  caption: string;
+  status: string;
+  external_post_id: string;
+  external_url: string;
+  error: string;
+  published_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface LinkedInConnectionStatus {
+  provider: string;
+  configured: boolean;
+  connected: boolean;
+  member_urn: string;
+  member_name: string;
+  scope: string;
+  expires_at: string | null;
+  connected_at: string | null;
+  has_refresh_token: boolean;
 }
 
 export interface StudioConfig {
