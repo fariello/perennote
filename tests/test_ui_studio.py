@@ -604,6 +604,14 @@ class TestStudioUI(unittest.TestCase):
                         page.wait_for_selector("#directoryTable")
                         page.fill("#directorySearchInput", "Claire")
                         page.wait_for_selector('[data-promote-id="dir-claire"]')
+                        email_link = page.locator('[data-directory-id="dir-claire"] a[href="mailto:claire@example.invalid"]')
+                        self.assertEqual(email_link.count(), 1)
+                        linkedin_link = page.locator(
+                            '[data-directory-id="dir-claire"] a[href="https://www.linkedin.com/in/claire-holloway-example"]'
+                        )
+                        self.assertEqual(linkedin_link.count(), 1)
+                        self.assertEqual(linkedin_link.get_attribute("target"), "_blank")
+                        self.assertEqual(linkedin_link.get_attribute("rel"), "noopener noreferrer")
                         page.click('[data-promote-id="dir-claire"]')
                         page.wait_for_selector("#statusBanner.ok")
                         page.wait_for_selector('[data-directory-id="dir-claire"] >> text=Promoted')

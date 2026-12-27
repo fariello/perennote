@@ -8,6 +8,31 @@ interface DirectoryViewProps {
   onNotify: (kind: "ok" | "err" | "warn" | "info", text: string) => void;
 }
 
+function safeHttpUrl(raw: string | null | undefined): string | null {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeMailtoHref(raw: string | null | undefined): string | null {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  const address = trimmed.replace(/^mailto:/i, "").trim();
+  if (!/^[^\s@<>?#/\\]+@[^\s@<>?#/\\]+\.[^\s@<>?#/\\]+$/.test(address)) {
+    return null;
+  }
+  return `mailto:${address}`;
+}
+
 export const DirectoryView: React.FC<DirectoryViewProps> = ({
   campaigns,
   onPromoted,
@@ -244,8 +269,38 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                 </td>
                 <td>{[entry.role_at_export, entry.organization].filter(Boolean).join(" · ") || "-"}</td>
                 <td>
-                  <div>{entry.export_email || "-"}</div>
-                  {entry.linkedin_url ? <div className="muted">{entry.linkedin_url}</div> : null}
+                  {(() => {
+                    const emailText = (entry.export_email || "").trim();
+                    const mailtoHref = safeMailtoHref(emailText);
+                    const linkedinText = (entry.linkedin_url || "").trim();
+                    const linkedinHref = safeHttpUrl(linkedinText);
+                    return (
+                      <>
+                        <div>
+                          {mailtoHref ? (
+                            <a href={mailtoHref}>{emailText}</a>
+                          ) : (
+                            emailText || "-"
+                          )}
+                        </div>
+                        {linkedinText ? (
+                          <div className="muted">
+                            {linkedinHref ? (
+                              <a
+                                href={linkedinHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {linkedinText}
+                              </a>
+                            ) : (
+                              linkedinText
+                            )}
+                          </div>
+                        ) : null}
+                      </>
+                    );
+                  })()}
                 </td>
                 <td>
                   {entry.promoted_person_id ? (
