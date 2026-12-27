@@ -613,6 +613,9 @@ class TestStudioUI(unittest.TestCase):
                         self.assertEqual(linkedin_link.get_attribute("target"), "_blank")
                         self.assertEqual(linkedin_link.get_attribute("rel"), "noopener noreferrer")
                         page.click('[data-promote-id="dir-claire"]')
+                        page.wait_for_selector("#promoteDialogTitle")
+                        page.fill("#promoPrivateNotes", "Met at research symposium.")
+                        page.click("#confirmPromoteNewBtn")
                         page.wait_for_selector("#statusBanner.ok")
                         page.wait_for_selector('[data-directory-id="dir-claire"] >> text=Promoted')
 

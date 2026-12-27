@@ -32,6 +32,7 @@ from starlette.routing import Match, Route
 from . import card_renderer
 from . import config as cfg_mod
 from . import crypto as crypto_mod
+from . import dedupe as dedupe_mod
 from . import llm_providers
 from . import mailer
 from . import media_pipeline
@@ -111,6 +112,7 @@ from .models import (
     CampaignItem,
     CardDraft,
     DirectoryEntry,
+    DuplicatePairIgnore,
     GenerationJob,
     Household,
     Interaction,
@@ -909,6 +911,34 @@ class DirectoryPromoteInput(BaseModel):
     salutation_name: str = ""
     campaign_id: str | None = None
     wave: str = ""
+    affiliation: str | None = None
+    position: str | None = None
+    geography: str = ""
+    export_email: str | None = None
+    linkedin_url: str | None = None
+    history: str = ""
+    private_notes: str = ""
+    private_notes_url: str = ""
+    followup_plan: str = ""
+    address_source: str = ""
+    keep_in_touch_days: int | None = None
+    link_to_person_id: str | None = None
+
+
+class DuplicateIgnoreInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    person_a_id: str = Field(..., min_length=1, max_length=128)
+    person_b_id: str = Field(..., min_length=1, max_length=128)
+    reason: str = ""
+
+
+class MergePeopleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    keep_person_id: str = Field(..., min_length=1, max_length=128)
+    merge_person_id: str = Field(..., min_length=1, max_length=128)
+    fields: dict[str, Any] = Field(default_factory=dict)
 
 
 class HouseholdCreate(BaseModel):
@@ -2533,6 +2563,123 @@ def create_app(
     # People and PersonChannels
     # -----------------------------------------------------------------------
 
+    @app.get("/api/people/duplicates")
+    def api_list_duplicate_people(
+        include_ignored: bool = Query(default=False),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        suggestions = dedupe_mod.find_duplicate_suggestions(
+            session, include_ignored=include_ignored
+        )
+        return {
+            "suggestions": suggestions,
+            "total": len(suggestions),
+        }
+
+    @app.post("/api/people/duplicates/ignore")
+    def api_ignore_duplicate_pair(
+        payload: DuplicateIgnoreInput,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        try:
+            pa_id, pb_id = dedupe_mod.canonical_pair(payload.person_a_id, payload.person_b_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        pa = session.scalars(select(Person).where(Person.id == pa_id)).first()
+        pb = session.scalars(select(Person).where(Person.id == pb_id)).first()
+        if pa is None or pb is None:
+            raise HTTPException(status_code=404, detail="One or both contacts not found.")
+        existing = session.scalars(
+            select(DuplicatePairIgnore).where(
+                DuplicatePairIgnore.person_a_id == pa_id,
+                DuplicatePairIgnore.person_b_id == pb_id,
+            )
+        ).first()
+        if existing is None:
+            existing = DuplicatePairIgnore(
+                workspace_id=session.workspace_id,
+                person_a_id=pa_id,
+                person_b_id=pb_id,
+                reason=payload.reason.strip(),
+                created_at=utc_now(),
+            )
+            session.add(existing)
+        elif payload.reason.strip():
+            existing.reason = payload.reason.strip()
+        _handle_db_commit(session)
+        return {
+            "ignored": True,
+            "person_a_id": pa_id,
+            "person_b_id": pb_id,
+            "reason": existing.reason,
+        }
+
+    @app.post("/api/people/duplicates/unignore")
+    def api_unignore_duplicate_pair(
+        payload: DuplicateIgnoreInput,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        try:
+            pa_id, pb_id = dedupe_mod.canonical_pair(payload.person_a_id, payload.person_b_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        session.execute(
+            delete(DuplicatePairIgnore).where(
+                DuplicatePairIgnore.person_a_id == pa_id,
+                DuplicatePairIgnore.person_b_id == pb_id,
+            )
+        )
+        _handle_db_commit(session)
+        return {"ignored": False, "person_a_id": pa_id, "person_b_id": pb_id}
+
+    @app.post("/api/people/merge")
+    def api_merge_people(
+        payload: MergePeopleInput,
+        ctx: AuthContext = Depends(get_auth_context),
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        require_workspace_owner(ctx, detail="Workspace owner role is required to merge contacts.")
+        # Validate URL fields if overridden
+        for url_field in ("private_notes_url", "address_source_url", "evidence_url"):
+            if url_field in payload.fields:
+                raw_url = str(payload.fields[url_field] or "").strip()
+                if raw_url:
+                    _validate_url_or_422(raw_url, field_label=url_field)
+        try:
+            keep, stats = dedupe_mod.merge_people(
+                session,
+                keep_person_id=payload.keep_person_id.strip(),
+                merge_person_id=payload.merge_person_id.strip(),
+                field_overrides=payload.fields,
+            )
+        except LookupError as exc:
+            session.rollback()
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            session.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        _handle_db_commit(session)
+        channels = list(
+            session.scalars(
+                select(PersonChannel)
+                .where(PersonChannel.person_id == keep.id)
+                .order_by(PersonChannel.is_primary.desc(), PersonChannel.created_at.asc())
+            ).all()
+        )
+        occasions = list(
+            session.scalars(
+                select(OccasionDate)
+                .where(OccasionDate.person_id == keep.id)
+                .order_by(OccasionDate.month.asc(), OccasionDate.day.asc())
+            ).all()
+        )
+        return {
+            "merged": True,
+            "merged_from_id": payload.merge_person_id.strip(),
+            "person": _serialize_person(keep, channels=channels, occasions=occasions),
+            "stats": stats,
+        }
+
     @app.get("/api/people")
     def api_list_people(
         q: str = "",
@@ -2782,6 +2929,14 @@ def create_app(
         person = session.scalars(select(Person).where(Person.id == person_id)).first()
         if person is None:
             raise HTTPException(status_code=404, detail="Person not found.")
+        session.execute(
+            delete(DuplicatePairIgnore).where(
+                or_(
+                    DuplicatePairIgnore.person_a_id == person.id,
+                    DuplicatePairIgnore.person_b_id == person.id,
+                )
+            )
+        )
         session.execute(delete(PersonChannel).where(PersonChannel.person_id == person.id))
         session.execute(delete(OccasionDate).where(OccasionDate.person_id == person.id))
         session.delete(person)
@@ -2955,6 +3110,17 @@ def create_app(
             raise HTTPException(status_code=404, detail="Directory entry not found.")
         return {"entry": _serialize_directory_entry(entry)}
 
+    @app.get("/api/directory/{entry_id}/duplicates")
+    def api_directory_entry_duplicates(
+        entry_id: str,
+        session: WorkspaceScopedSession = Depends(get_workspace_session),
+    ) -> dict[str, Any]:
+        entry = session.scalars(select(DirectoryEntry).where(DirectoryEntry.id == entry_id)).first()
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Directory entry not found.")
+        matches = dedupe_mod.find_duplicates_for_directory_entry(session, entry)
+        return {"entry_id": entry_id, "matches": matches}
+
     @app.post("/api/directory/{entry_id}/promote")
     def api_promote_directory_entry(
         entry_id: str,
@@ -2965,6 +3131,144 @@ def create_app(
         if entry is None:
             raise HTTPException(status_code=404, detail="Directory entry not found.")
         opts = payload or DirectoryPromoteInput()
+
+        if opts.private_notes_url.strip():
+            _validate_url_or_422(opts.private_notes_url.strip(), field_label="private_notes_url")
+
+        def _append_distinct(existing_val: str, added_val: str) -> str:
+            base = (existing_val or "").strip()
+            extra = (added_val or "").strip()
+            if not extra:
+                return existing_val or ""
+            if not base:
+                return extra
+            if extra.lower() in base.lower():
+                return existing_val
+            return f"{base}\n\n{extra}"
+
+        if opts.link_to_person_id:
+            target = session.scalars(
+                select(Person).where(Person.id == opts.link_to_person_id.strip())
+            ).first()
+            if target is None:
+                raise HTTPException(status_code=404, detail="Target contact not found in workspace.")
+            now = utc_now()
+            if opts.circle.strip() and not target.circle.strip():
+                target.circle = opts.circle.strip()
+            if opts.salutation_name.strip() and not target.salutation_name.strip():
+                target.salutation_name = opts.salutation_name.strip()
+            if opts.affiliation is not None and opts.affiliation.strip() and not target.affiliation.strip():
+                target.affiliation = opts.affiliation.strip()
+            if opts.position is not None and opts.position.strip() and not target.position.strip():
+                target.position = opts.position.strip()
+            if opts.geography.strip() and not target.geography.strip():
+                target.geography = opts.geography.strip()
+            if opts.address_source.strip() and not target.address_source.strip():
+                target.address_source = opts.address_source.strip()
+            if opts.keep_in_touch_days is not None and target.keep_in_touch_days is None:
+                if opts.keep_in_touch_days < 1:
+                    raise HTTPException(status_code=422, detail="keep_in_touch_days must be >= 1.")
+                target.keep_in_touch_days = opts.keep_in_touch_days
+            if opts.history.strip():
+                target.history = _append_distinct(target.history, opts.history)
+            if opts.private_notes.strip():
+                target.private_notes = _append_distinct(target.private_notes, opts.private_notes)
+            if opts.private_notes_url.strip() and not target.private_notes_url.strip():
+                target.private_notes_url = opts.private_notes_url.strip()
+            if opts.followup_plan.strip():
+                target.followup_plan = _append_distinct(target.followup_plan, opts.followup_plan)
+            target.updated_at = now
+
+            existing_channels = list(
+                session.scalars(
+                    select(PersonChannel).where(PersonChannel.person_id == target.id)
+                ).all()
+            )
+            email_val = (
+                opts.export_email.strip() if opts.export_email is not None else entry.export_email.strip()
+            )
+            li_val = (
+                opts.linkedin_url.strip() if opts.linkedin_url is not None else entry.linkedin_url.strip()
+            )
+            existing_norm_emails = {
+                dedupe_mod.normalize_email(c.value)
+                for c in existing_channels
+                if c.channel_type in ("email", "work_email")
+            }
+            if email_val and dedupe_mod.normalize_email(email_val) not in existing_norm_emails:
+                has_primary = any(c.channel_type == "email" and c.is_primary for c in existing_channels)
+                ch_email = PersonChannel(
+                    workspace_id=session.workspace_id,
+                    person_id=target.id,
+                    channel_type="email",
+                    label="directory",
+                    value=email_val,
+                    is_primary=not has_primary,
+                    verified=False,
+                    source="directory",
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(ch_email)
+                existing_channels.append(ch_email)
+
+            existing_li_keys = {
+                dedupe_mod._extract_social_key(c.value, c.channel_type, c.label)
+                for c in existing_channels
+            }
+            if li_val:
+                li_key = dedupe_mod._extract_social_key(li_val, "linkedin", "linkedin")
+                if li_key is None or li_key not in existing_li_keys:
+                    ch_li = PersonChannel(
+                        workspace_id=session.workspace_id,
+                        person_id=target.id,
+                        channel_type="linkedin",
+                        label="linkedin",
+                        value=li_val,
+                        is_primary=False,
+                        verified=False,
+                        source="directory",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(ch_li)
+                    existing_channels.append(ch_li)
+
+            entry.promoted_person_id = target.id
+            entry.updated_at = now
+            if opts.campaign_id:
+                camp = session.scalars(select(Campaign).where(Campaign.id == opts.campaign_id)).first()
+                if camp is None:
+                    raise HTTPException(status_code=404, detail="Campaign not found in workspace.")
+                already_in_camp = session.scalars(
+                    select(CampaignItem).where(
+                        CampaignItem.campaign_id == camp.id,
+                        CampaignItem.person_id == target.id,
+                    )
+                ).first()
+                if already_in_camp is None:
+                    session.add(
+                        CampaignItem(
+                            workspace_id=session.workspace_id,
+                            campaign_id=camp.id,
+                            person_id=target.id,
+                            household_id=None,
+                            wave=opts.wave.strip(),
+                            decision="Review",
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+            _handle_db_commit(session)
+            occasions = list(
+                session.scalars(select(OccasionDate).where(OccasionDate.person_id == target.id)).all()
+            )
+            return {
+                "already_promoted": True,
+                "linked_existing": True,
+                "entry": _serialize_directory_entry(entry),
+                "person": _serialize_person(target, channels=existing_channels, occasions=occasions),
+            }
 
         if entry.promoted_person_id:
             existing = session.scalars(
@@ -2982,16 +3286,32 @@ def create_app(
                     "person": _serialize_person(existing, channels=channels),
                 }
 
+        if opts.keep_in_touch_days is not None and opts.keep_in_touch_days < 1:
+            raise HTTPException(status_code=422, detail="keep_in_touch_days must be >= 1.")
+
         now = utc_now()
         name_parts = entry.name.split()
         salutation = opts.salutation_name.strip() or (name_parts[0] if name_parts else "")
+        affiliation = (
+            opts.affiliation.strip() if opts.affiliation is not None else entry.organization
+        )
+        position = (
+            opts.position.strip() if opts.position is not None else entry.role_at_export
+        )
         person = Person(
             workspace_id=session.workspace_id,
             name=entry.name,
             salutation_name=salutation,
             circle=opts.circle.strip(),
-            affiliation=entry.organization,
-            position=entry.role_at_export,
+            affiliation=affiliation,
+            position=position,
+            geography=opts.geography.strip(),
+            history=opts.history.strip(),
+            private_notes=opts.private_notes.strip(),
+            private_notes_url=opts.private_notes_url.strip(),
+            followup_plan=opts.followup_plan.strip(),
+            address_source=opts.address_source.strip() or "directory",
+            keep_in_touch_days=opts.keep_in_touch_days,
             connected_date=entry.connected_date,
             extra_links_json=entry.extra_links_json,
             extra_comments_json=entry.extra_comments_json,
@@ -3001,14 +3321,20 @@ def create_app(
         session.add(person)
         session.flush()
 
+        email_val = (
+            opts.export_email.strip() if opts.export_email is not None else entry.export_email.strip()
+        )
+        linkedin_val = (
+            opts.linkedin_url.strip() if opts.linkedin_url is not None else entry.linkedin_url.strip()
+        )
         channels: list[PersonChannel] = []
-        if entry.export_email.strip():
+        if email_val:
             ch_email = PersonChannel(
                 workspace_id=session.workspace_id,
                 person_id=person.id,
                 channel_type="email",
                 label="primary",
-                value=entry.export_email.strip(),
+                value=email_val,
                 is_primary=True,
                 verified=False,
                 source="directory",
@@ -3017,13 +3343,13 @@ def create_app(
             )
             session.add(ch_email)
             channels.append(ch_email)
-        if entry.linkedin_url.strip():
+        if linkedin_val:
             ch_li = PersonChannel(
                 workspace_id=session.workspace_id,
                 person_id=person.id,
                 channel_type="linkedin",
                 label="linkedin",
-                value=entry.linkedin_url.strip(),
+                value=linkedin_val,
                 is_primary=False,
                 verified=False,
                 source="directory",

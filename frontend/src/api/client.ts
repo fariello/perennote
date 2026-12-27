@@ -6,9 +6,12 @@ import type {
   CampaignPayload,
   CardDraft,
   CardDraftPayload,
+  DirectoryDuplicateMatch,
   DirectoryEntry,
   DirectoryEntryCreate,
   DirectoryPromotePayload,
+  DuplicateSuggestion,
+  MergePeopleResult,
   GenerationJob,
   GenerationJobCreatePayload,
   GenerationVariant,
@@ -402,11 +405,63 @@ class PerennoteApiClient {
     return res.entry;
   }
 
+  async listDuplicatePeople(includeIgnored = false): Promise<DuplicateSuggestion[]> {
+    const qs = includeIgnored ? "?include_ignored=true" : "";
+    const res = await this.request<{ suggestions: DuplicateSuggestion[] }>(
+      `api/people/duplicates${qs}`,
+    );
+    return res.suggestions;
+  }
+
+  async ignoreDuplicatePair(
+    personAId: string,
+    personBId: string,
+    reason = "",
+  ): Promise<{ ignored: boolean; person_a_id: string; person_b_id: string }> {
+    return this.request("api/people/duplicates/ignore", {
+      method: "POST",
+      body: { person_a_id: personAId, person_b_id: personBId, reason },
+    });
+  }
+
+  async unignoreDuplicatePair(
+    personAId: string,
+    personBId: string,
+  ): Promise<{ ignored: boolean; person_a_id: string; person_b_id: string }> {
+    return this.request("api/people/duplicates/unignore", {
+      method: "POST",
+      body: { person_a_id: personAId, person_b_id: personBId },
+    });
+  }
+
+  async mergePeople(
+    keepPersonId: string,
+    mergePersonId: string,
+    fields: Record<string, unknown>,
+  ): Promise<MergePeopleResult> {
+    return this.request("api/people/merge", {
+      method: "POST",
+      body: {
+        keep_person_id: keepPersonId,
+        merge_person_id: mergePersonId,
+        fields,
+      },
+    });
+  }
+
+  async listDirectoryDuplicates(entryId: string): Promise<DirectoryDuplicateMatch[]> {
+    const res = await this.request<{ matches: DirectoryDuplicateMatch[] }>(
+      `api/directory/${encodeURIComponent(entryId)}/duplicates`,
+    );
+    return res.matches;
+  }
+
   async promoteDirectoryEntry(
     entryId: string,
     payload?: DirectoryPromotePayload,
   ): Promise<{
     already_promoted: boolean;
+    linked_existing?: boolean;
     entry: DirectoryEntry;
     person: Person;
   }> {

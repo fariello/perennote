@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type {
+  DuplicateMatchReason,
+  DuplicateSuggestion,
   Household,
   OccasionDate,
   OccasionType,
@@ -10,6 +12,7 @@ import type {
 } from "../types/api";
 import { buildPeopleSearchIndex, filterAndRankPeople } from "../utils/searchIndex";
 import { VirtualList } from "../components/VirtualList";
+import { MergePeopleModal } from "../components/MergePeopleModal";
 
 const CHANNEL_TYPES = [
   "email",
@@ -118,6 +121,79 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   const [newName, setNewName] = useState("");
   const [newEmail, setNewEmail] = useState("");
   const [newCircle, setNewCircle] = useState("");
+
+  // Duplicates & merge state
+  const [dupCount, setDupCount] = useState(0);
+  const [showDupsModal, setShowDupsModal] = useState(false);
+  const [showIgnoredDups, setShowIgnoredDups] = useState(false);
+  const [dupLoading, setDupLoading] = useState(false);
+  const [dupSuggestions, setDupSuggestions] = useState<DuplicateSuggestion[]>([]);
+  const [mergePair, setMergePair] = useState<{
+    personA: Person;
+    personB: Person;
+    matchReasons?: DuplicateMatchReason[];
+  } | null>(null);
+  const [showManualMergePicker, setShowManualMergePicker] = useState(false);
+  const [manualMergeQuery, setManualMergeQuery] = useState("");
+
+  const refreshDuplicates = useCallback(
+    async (includeIgnored = showIgnoredDups) => {
+      setDupLoading(true);
+      try {
+        const list = await apiClient.listDuplicatePeople(includeIgnored);
+        setDupSuggestions(list);
+        setDupCount(list.filter((s) => !s.ignored).length);
+      } catch {
+        // Non-blocking background count
+      } finally {
+        setDupLoading(false);
+      }
+    },
+    [showIgnoredDups],
+  );
+
+  useEffect(() => {
+    if (loading || people.length < 2) {
+      setDupCount(0);
+      setDupSuggestions([]);
+      return;
+    }
+    void refreshDuplicates(showIgnoredDups);
+  }, [loading, people.length, showIgnoredDups, refreshDuplicates]);
+
+  const handleIgnorePair = async (personAId: string, personBId: string) => {
+    try {
+      await apiClient.ignoreDuplicatePair(personAId, personBId);
+      onNotify("ok", "Duplicate suggestion ignored.");
+      await refreshDuplicates(showIgnoredDups);
+    } catch (err) {
+      onNotify(
+        "err",
+        err instanceof ApiError ? err.friendlyMessage : "Failed to ignore duplicate pair.",
+      );
+    }
+  };
+
+  const handleUnignorePair = async (personAId: string, personBId: string) => {
+    try {
+      await apiClient.unignoreDuplicatePair(personAId, personBId);
+      onNotify("ok", "Duplicate suggestion restored.");
+      await refreshDuplicates(showIgnoredDups);
+    } catch (err) {
+      onNotify(
+        "err",
+        err instanceof ApiError ? err.friendlyMessage : "Failed to restore duplicate pair.",
+      );
+    }
+  };
+
+  const handleMergedComplete = async (merged: Person, removedId: string) => {
+    onPersonDeletedLocal(removedId);
+    onPersonUpdatedLocal(merged);
+    onSelectPerson(merged.id);
+    await onPeopleChanged();
+    await refreshDuplicates(showIgnoredDups);
+  };
 
   // Channel creation state
   const [chType, setChType] = useState<string>("email");
@@ -536,6 +612,17 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
             >
               {creatingNew ? "Cancel New Contact" : "+ New Contact"}
             </button>
+            <button
+              type="button"
+              id="duplicatesReviewBtn"
+              className="btn btn-sm"
+              onClick={() => {
+                setShowDupsModal(true);
+                void refreshDuplicates(showIgnoredDups);
+              }}
+            >
+              {dupCount > 0 ? `Duplicates (${dupCount})` : "Duplicates"}
+            </button>
             <label className="field-inline" style={{ cursor: "pointer" }}>
               <input
                 id="xlsxOverwriteCheckbox"
@@ -779,6 +866,18 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                       onClick={() => void handleSavePerson()}
                     >
                       {saving ? "Saving..." : "Save Contact"}
+                    </button>
+                    <button
+                      type="button"
+                      id="mergeWithSelectedPersonBtn"
+                      className="btn btn-sm"
+                      disabled={saving || people.length < 2}
+                      onClick={() => {
+                        setManualMergeQuery("");
+                        setShowManualMergePicker(true);
+                      }}
+                    >
+                      Merge with...
                     </button>
                     <button
                       type="button"
@@ -1278,6 +1377,244 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
           </div>
         </div>
       )}
+
+      {showDupsModal ? (
+        <div
+          className="dialog-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="duplicatesModalTitle"
+        >
+          <div
+            className="dialog-card"
+            style={{ maxWidth: "760px", maxHeight: "88vh", overflowY: "auto" }}
+          >
+            <div className="section-head" style={{ marginBottom: "0.75rem" }}>
+              <div>
+                <h3 id="duplicatesModalTitle" className="section-title">
+                  Possible Duplicate Contacts
+                </h3>
+                <p className="muted">
+                  Matched by identical names, email addresses, LinkedIn, Facebook, Instagram,
+                  website, or phone numbers.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setShowDupsModal(false)}
+              >
+                Close
+              </button>
+            </div>
+
+            <div style={{ marginBottom: "0.75rem" }}>
+              <label className="field-inline" style={{ cursor: "pointer" }}>
+                <input
+                  id="showIgnoredDupsCheckbox"
+                  type="checkbox"
+                  checked={showIgnoredDups}
+                  onChange={(e) => setShowIgnoredDups(e.target.checked)}
+                />
+                Show ignored pairs
+              </label>
+            </div>
+
+            {dupLoading ? (
+              <div className="loading-state" role="status">
+                Scanning contacts for duplicates...
+              </div>
+            ) : dupSuggestions.length === 0 ? (
+              <div className="empty-state">
+                {showIgnoredDups
+                  ? "No duplicate suggestions (active or ignored)."
+                  : "No active duplicate suggestions found."}
+              </div>
+            ) : (
+              <div>
+                {dupSuggestions.map((sug) => {
+                  const fullA = people.find((p) => p.id === sug.person_a_id);
+                  const fullB = people.find((p) => p.id === sug.person_b_id);
+                  return (
+                    <div
+                      key={`${sug.person_a_id}:${sug.person_b_id}`}
+                      data-dup-pair={`${sug.person_a_id}:${sug.person_b_id}`}
+                      className="card-section"
+                      style={{
+                        marginBottom: "0.6rem",
+                        opacity: sug.ignored ? 0.72 : 1,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "flex-start",
+                          gap: "0.75rem",
+                        }}
+                      >
+                        <div>
+                          <div>
+                            <strong>{sug.person_a.name}</strong>{" "}
+                            <span className="muted">and</span>{" "}
+                            <strong>{sug.person_b.name}</strong>{" "}
+                            {sug.ignored ? <span className="pill pill-neutral">Ignored</span> : null}
+                          </div>
+                          <div className="muted" style={{ fontSize: "0.82rem", marginTop: "0.2rem" }}>
+                            Left: {[sug.person_a.circle, sug.person_a.affiliation, sug.person_a.primary_email].filter(Boolean).join(" | ") || sug.person_a_id}
+                          </div>
+                          <div className="muted" style={{ fontSize: "0.82rem" }}>
+                            Right: {[sug.person_b.circle, sug.person_b.affiliation, sug.person_b.primary_email].filter(Boolean).join(" | ") || sug.person_b_id}
+                          </div>
+                          <div style={{ display: "flex", gap: "0.3rem", flexWrap: "wrap", marginTop: "0.35rem" }}>
+                            {sug.match_reasons.map((r, idx) => (
+                              <span key={`${r.kind}-${idx}`} className="pill pill-info">
+                                {r.label}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="btn-row" style={{ flexShrink: 0 }}>
+                          {fullA && fullB ? (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                setShowDupsModal(false);
+                                setMergePair({
+                                  personA: fullA,
+                                  personB: fullB,
+                                  matchReasons: sug.match_reasons,
+                                });
+                              }}
+                            >
+                              Review &amp; Merge
+                            </button>
+                          ) : null}
+                          {sug.ignored ? (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => void handleUnignorePair(sug.person_a_id, sug.person_b_id)}
+                            >
+                              Restore
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => void handleIgnorePair(sug.person_a_id, sug.person_b_id)}
+                            >
+                              Ignore
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {showManualMergePicker && selectedPerson ? (
+        <div
+          className="dialog-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="manualMergePickerTitle"
+        >
+          <div className="dialog-card" style={{ maxWidth: "560px", maxHeight: "82vh", overflowY: "auto" }}>
+            <div className="section-head" style={{ marginBottom: "0.75rem" }}>
+              <div>
+                <h3 id="manualMergePickerTitle" className="section-title">
+                  Merge "{selectedPerson.name}" with...
+                </h3>
+                <p className="muted">Choose another contact to merge with this one.</p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setShowManualMergePicker(false)}
+              >
+                Cancel
+              </button>
+            </div>
+            <div className="field" style={{ marginBottom: "0.75rem" }}>
+              <input
+                type="search"
+                value={manualMergeQuery}
+                onChange={(e) => setManualMergeQuery(e.target.value)}
+                placeholder="Filter contacts by name or email..."
+                autoFocus
+              />
+            </div>
+            <div>
+              {people
+                .filter((p) => p.id !== selectedPerson.id)
+                .filter((p) => {
+                  const q = manualMergeQuery.trim().toLowerCase();
+                  if (!q) {
+                    return true;
+                  }
+                  return (
+                    p.name.toLowerCase().includes(q) ||
+                    p.affiliation.toLowerCase().includes(q) ||
+                    p.channels.some((c) => c.value.toLowerCase().includes(q))
+                  );
+                })
+                .slice(0, 40)
+                .map((candidate) => (
+                  <div
+                    key={candidate.id}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                      borderTop: "1px solid var(--rule)",
+                      padding: "0.45rem 0",
+                    }}
+                  >
+                    <div>
+                      <strong>{candidate.name}</strong>
+                      <div className="muted" style={{ fontSize: "0.8rem" }}>
+                        {[candidate.circle, candidate.affiliation, candidate.channels.find((c) => c.channel_type === "email")?.value]
+                          .filter(Boolean)
+                          .join(" | ") || candidate.id}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setShowManualMergePicker(false);
+                        setMergePair({ personA: selectedPerson, personB: candidate });
+                      }}
+                    >
+                      Select
+                    </button>
+                  </div>
+                ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {mergePair ? (
+        <MergePeopleModal
+          personA={mergePair.personA}
+          personB={mergePair.personB}
+          households={households}
+          matchReasons={mergePair.matchReasons}
+          onClose={() => setMergePair(null)}
+          onMerged={handleMergedComplete}
+          onIgnore={handleIgnorePair}
+          onNotify={onNotify}
+        />
+      ) : null}
     </section>
   );
 };

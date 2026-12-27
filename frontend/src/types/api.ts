@@ -420,6 +420,59 @@ export interface DirectoryPromotePayload {
   salutation_name?: string;
   campaign_id?: string | null;
   wave?: string;
+  affiliation?: string | null;
+  position?: string | null;
+  geography?: string;
+  export_email?: string | null;
+  linkedin_url?: string | null;
+  history?: string;
+  private_notes?: string;
+  private_notes_url?: string;
+  followup_plan?: string;
+  address_source?: string;
+  keep_in_touch_days?: number | null;
+  link_to_person_id?: string | null;
+}
+
+export interface DuplicateMatchReason {
+  kind: string;
+  label: string;
+  value: string;
+}
+
+export interface DuplicatePersonSummary {
+  id: string;
+  name: string;
+  circle: string;
+  affiliation: string;
+  position: string;
+  geography: string;
+  primary_email: string;
+  channel_count: number;
+}
+
+export interface DuplicateSuggestion {
+  person_a_id: string;
+  person_b_id: string;
+  person_a: DuplicatePersonSummary;
+  person_b: DuplicatePersonSummary;
+  match_reasons: DuplicateMatchReason[];
+  score: number;
+  ignored: boolean;
+  ignored_reason: string;
+}
+
+export interface DirectoryDuplicateMatch {
+  person: DuplicatePersonSummary;
+  match_reasons: DuplicateMatchReason[];
+  score: number;
+}
+
+export interface MergePeopleResult {
+  merged: boolean;
+  merged_from_id: string;
+  person: Person;
+  stats: Record<string, number>;
 }
 
 export interface HouseholdMemberSummary {

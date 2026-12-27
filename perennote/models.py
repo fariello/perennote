@@ -921,6 +921,34 @@ class RateLimitEvent(TenantScopedMixin, Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
 
 
+class DuplicatePairIgnore(TenantScopedMixin, Base):
+    """Dismissed duplicate-person suggestion pair stored in canonical ``(a < b)`` order."""
+
+    __tablename__ = "duplicate_pair_ignores"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "id", name="uq_duplicate_pair_ignores_workspace_id_id"),
+        UniqueConstraint(
+            "workspace_id",
+            "person_a_id",
+            "person_b_id",
+            name="uq_duplicate_pair_ignores_ws_pair",
+        ),
+        CheckConstraint(
+            "person_a_id < person_b_id",
+            name="duplicate_pair_ignores_canonical_order",
+        ),
+        _composite_fk("person_a_id", "people", name="fk_duplicate_pair_ignores_ws_person_a"),
+        _composite_fk("person_b_id", "people", name="fk_duplicate_pair_ignores_ws_person_b"),
+        Index("ix_duplicate_pair_ignores_ws_person_a", "workspace_id", "person_a_id"),
+        Index("ix_duplicate_pair_ignores_ws_person_b", "workspace_id", "person_b_id"),
+    )
+
+    person_a_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    person_b_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
 TENANT_SCOPED_MODELS: tuple[type[TenantScopedMixin], ...] = (
     UserMembership,
     Household,
@@ -961,4 +989,9 @@ HOSTED_OPERATIONAL_TABLES: tuple[str, ...] = (
     Invite.__tablename__,
 ) + HOSTED_TENANT_TABLES
 
+# Kept pinned to the 0002 migration table set so fresh DB upgrades succeed cleanly.
 RLS_PROTECTED_TABLES: tuple[str, ...] = TENANT_SCOPED_TABLES + HOSTED_TENANT_TABLES
+
+ALL_RLS_PROTECTED_TABLES: tuple[str, ...] = RLS_PROTECTED_TABLES + (
+    DuplicatePairIgnore.__tablename__,
+)

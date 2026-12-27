@@ -302,6 +302,7 @@ export const App: React.FC = () => {
                       : [person, ...prev],
                   );
                 }}
+                onOpenPerson={handleOpenPerson}
                 onNotify={notify}
               />
             ) : null}
